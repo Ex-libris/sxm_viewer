@@ -596,7 +596,7 @@ class MatrixFitDialog(QtWidgets.QDialog):
         try:
             header, _fds = self.viewer.headers.get(str(self._fit_anchor_path), (None, None))
             if header:
-                return float(self.viewer._header_scan_angle(header) or 0.0)
+                return float(self.viewer._header_frame_angle(header) or 0.0)
         except Exception:
             pass
         return 0.0

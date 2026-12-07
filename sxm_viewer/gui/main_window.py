@@ -2226,8 +2226,19 @@ QLabel:hover {{
     def _header_extent(self, header):
         return main_window_spectro.header_extent(self, header)
 
+    def _header_frame_angle(self, header):
+        """Scan angle in the viewer's rotation convention, for all geometry.
+
+        Native Anfatec headers count the angle the other way round from the
+        transforms here; see ``spec_mapping.header_frame_angle``.
+        """
+        return spec_mapping.header_frame_angle(header, self._header_scan_angle(header))
+
     def _header_scan_angle(self, header):
-        """Return the configured scan angle (degrees) for a header, defaulting to 0.0."""
+        """Scan angle (degrees) as the header records it, defaulting to 0.0.
+
+        For display only: geometry must use ``_header_frame_angle``.
+        """
         if not header:
             return 0.0
         for key in ("Angle", "ScanAngle", "scan_angle", "Scan_Angle"):
@@ -6273,7 +6284,7 @@ QLabel:hover {{
         cy_nm = as_nm('yCenter', 'YPhysUnit')
         if None in (x_range_nm, y_range_nm, cx_nm, cy_nm):
             return None
-        angle = _safe_float(header.get('Angle')) or 0.0
+        angle = self._header_frame_angle(header)
         clamp = lambda v: max(-1000.0, min(1000.0, v))
         return {
             'key': str(path),
@@ -9115,7 +9126,7 @@ QLabel:hover {{
         return spec_mapping.map_spec_to_pixels(
             spec,
             spec_mapping.header_extent(header),
-            spec_mapping.header_scan_angle(header),
+            spec_mapping.header_frame_angle(header),
             xpix, ypix,
             thumb_crop=thumb_crop,
             cloud_bounds=lambda: self._spec_cloud_bounds(file_key, spec),

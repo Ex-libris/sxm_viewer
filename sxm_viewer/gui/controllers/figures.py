@@ -302,7 +302,7 @@ class FigureController:
                 "name": Path(key).stem,
                 "time": time,
                 "extent": list(extent) if extent else None,
-                "angle": float(viewer._header_scan_angle(header) or 0.0),
+                "angle": float(viewer._header_frame_angle(header) or 0.0),
                 "tag": tag,
                 "bias_v": _header_bias_v(header),
                 "setpoint": setpoint,

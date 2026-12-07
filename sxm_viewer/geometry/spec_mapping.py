@@ -78,7 +78,11 @@ def header_extent(header):
 
 
 def header_scan_angle(header):
-    """Scan angle in degrees, 0.0 when absent/unparseable."""
+    """Scan angle in degrees as the header records it, 0.0 when absent/unparseable.
+
+    For display. Geometry must use ``header_frame_angle``: native Anfatec
+    headers count the angle the other way round from the viewer's transforms.
+    """
     if not header:
         return 0.0
     for key in _ANGLE_KEYS:
@@ -88,6 +92,41 @@ def header_scan_angle(header):
             except (TypeError, ValueError):
                 continue
     return 0.0
+
+
+# Sign that turns a header's recorded Angle into the viewer's rotation
+# convention, which is the one every transform in this module (and its hand-
+# synced copies, see CLAUDE.md) uses: positive angle = the scan frame turned
+# CLOCKWISE on the sample (x right, y up). Headers converted from Nanonis /
+# WSxM record their angle in that convention already and keep the default.
+#
+# Native Anfatec/SXM headers record it the other way round: positive Angle
+# turns the frame COUNTER-CLOCKWISE on the sample, so the sample appears
+# turned clockwise in the image. Measured on the instrument with the GoXY
+# probe (sxm_points, 2026-11-24, Angle 0 and 30) and confirmed on saved data
+# (Au(111) 2026-12-02, images 09->10 at -60 deg and 18->19 at 80 deg: the
+# molecule only lands on the same sample position in consecutive frames
+# with this sign).
+ANFATEC_ANGLE_SIGN = -1.0
+
+
+def is_converted_header(header):
+    """True for a header the Nanonis/WSxM adapters wrote (``ConvertedSource``)."""
+    return bool(header) and header.get("ConvertedSource") not in (None, "")
+
+
+def header_frame_angle(header, recorded=None):
+    """Scan angle in degrees in the viewer's rotation convention.
+
+    Use this, not ``header_scan_angle``, for every geometric purpose
+    (spec <-> pixel mapping, footprints, minimap, grid orientation).
+    ``header_scan_angle`` stays the value as recorded, for display.
+    ``recorded`` is the recorded angle when the caller has already parsed it.
+    """
+    angle = header_scan_angle(header) if recorded is None else float(recorded or 0.0)
+    if angle and not is_converted_header(header):
+        return ANFATEC_ANGLE_SIGN * angle
+    return angle
 
 
 def fallback_spec_coords(idx, xpix, ypix):
@@ -195,7 +234,9 @@ def map_spec_to_pixels(spec, extent, angle_deg, xpix, ypix,
     """Map a spec's absolute (x, y) nm to fractional (col, row) pixels.
 
     ``extent`` is ``[x0, x1, y1, y0]`` (see ``header_extent``);
-    ``angle_deg`` the image's scan angle; ``cloud_bounds`` an optional
+    ``angle_deg`` the image's scan angle in the viewer's convention
+    (``header_frame_angle``, positive = frame turned clockwise on the
+    sample), NOT the raw header value; ``cloud_bounds`` an optional
     ``(xmin, xmax, ymin, ymax)`` tuple *or callable* used only on fallback
     paths.
 

@@ -2073,7 +2073,7 @@ def _scan_spectros(
             try:
                 header, _fds = headers.get(str(pth), (None, None))
                 extent = viewer._header_extent(header or {}) if header is not None else None
-                angle = viewer._header_scan_angle(header or {}) if header is not None else 0.0
+                angle = viewer._header_frame_angle(header or {}) if header is not None else 0.0
             except Exception:
                 extent = None
                 angle = 0.0

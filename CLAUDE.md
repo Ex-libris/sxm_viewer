@@ -633,6 +633,22 @@ the result instead of rotating it. This is invisible on square scans (which
 is why it shipped unnoticed) and only showed up as visibly smeared/distorted
 point clouds on an elongated real scan (2.5nm × 7.5nm).
 
+**Angle sign: never feed the raw header Angle to geometry.** The transforms
+here use one convention: positive angle = scan frame turned *clockwise* on
+the sample (x right, y up), which is what converted Nanonis/WSxM headers
+record. Native Anfatec headers record the opposite: positive `Angle` turns
+the frame *counter-clockwise* (the sample appears turned clockwise in the
+image) - measured on the instrument (GoXY probe, sxm_points, 2026-11-24) and
+confirmed on saved data. Using the raw value drew every marker on a rotated
+Anfatec scan at the mirror-rotated position (invisible at Angle 0). So:
+geometry uses `spec_mapping.header_frame_angle(header)` /
+`viewer._header_frame_angle(header)` (negates the angle unless the header
+has `ConvertedSource`); `header_scan_angle` / `_header_scan_angle` are the
+recorded value, for display only. Locked by
+`sxm_viewer/tests/test_spec_mapping_angle.py`. Caveat: provider code that
+works on a header *before* it is written (e.g. the WSxM adapter's profile
+points) has no `ConvertedSource` yet and must keep the raw angle.
+
 Three other places independently reimplement pieces of this same rotate-
 then-normalize convention, on purpose (not shared via a common helper, for
 locality/perf reasons) — if any of them drifts out of sync with

@@ -70,8 +70,8 @@ def _images_form_repeat_group(viewer, image_a, image_b, image_extents, *, overla
     try:
         header_a, _ = viewer.headers.get(str(image_a.get("path")), (None, None))
         header_b, _ = viewer.headers.get(str(image_b.get("path")), (None, None))
-        angle_a = float(viewer._header_scan_angle(header_a)) if header_a is not None else 0.0
-        angle_b = float(viewer._header_scan_angle(header_b)) if header_b is not None else 0.0
+        angle_a = float(viewer._header_frame_angle(header_a)) if header_a is not None else 0.0
+        angle_b = float(viewer._header_frame_angle(header_b)) if header_b is not None else 0.0
         if abs(angle_a - angle_b) > angle_tol_deg:
             return False
     except Exception:
@@ -174,7 +174,7 @@ def _assign_spectros_to_images(viewer):
         try:
             header, _fds = viewer.headers.get(str(img['path']), (None, None))
             extent = viewer._header_extent(header or {}) if header is not None else None
-            angle = viewer._header_scan_angle(header or {}) if header is not None else 0.0
+            angle = viewer._header_frame_angle(header or {}) if header is not None else 0.0
         except Exception:
             extent = None
             angle = 0.0

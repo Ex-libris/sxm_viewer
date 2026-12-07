@@ -485,7 +485,7 @@ def _spectros_near_thumb_pos(viewer, file_key: str, header: dict, thumb_pos_px: 
     # function's +theta forward rotation. Mirrors the fix applied there.
     u_nm = u * xspan
     v_nm = v * yspan
-    angle_deg = viewer._header_scan_angle(header) if header is not None and hasattr(viewer, "_header_scan_angle") else 0.0
+    angle_deg = viewer._header_frame_angle(header) if header is not None and hasattr(viewer, "_header_frame_angle") else 0.0
     if angle_deg:
         theta = math.radians(angle_deg)
         cos_t = math.cos(theta)
