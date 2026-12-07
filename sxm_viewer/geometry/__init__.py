@@ -15,6 +15,8 @@ Modules:
 from .spec_mapping import (  # noqa: F401
     header_extent,
     header_scan_angle,
+    header_frame_angle,
+    is_converted_header,
     fallback_spec_coords,
     apply_thumb_crop,
     map_spec_by_grid,
@@ -26,6 +28,8 @@ from .spec_mapping import (  # noqa: F401
 __all__ = [
     "header_extent",
     "header_scan_angle",
+    "header_frame_angle",
+    "is_converted_header",
     "fallback_spec_coords",
     "apply_thumb_crop",
     "map_spec_by_grid",

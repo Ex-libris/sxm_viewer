@@ -4,6 +4,16 @@ Notable changes to SXM Viewer. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+- **Fix: spectroscopy positions on rotated Anfatec scans**: markers on
+  thumbnails, the preview, insets, the frame minimap, grid maps and reports
+  were drawn at the mirror-rotated position whenever the scan Angle was not
+  0, because native Anfatec headers count the angle the other way round from
+  Nanonis (positive Angle turns the scan frame counter-clockwise on the
+  sample, so the sample appears turned clockwise in the image). Spectra
+  inside the frame could also be flagged off-frame. The header and
+  everything shown to the user keep the recorded Angle; converted Nanonis /
+  WSxM files are unchanged.
+
 - **Figures: headers on the image**: Format > Headers (a new card) can put a
   frame's header (Δz, V, size, name ...) on the image itself instead of the
   band above it - top left / centre / right or bottom left / centre / right

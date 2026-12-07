@@ -212,7 +212,8 @@ class ReportController:
     Public surface: ``generate_folder_report()`` (interactive entry point,
     asks for a save path) and ``generate_report_to(out_path)`` (headless/
     programmatic). Expects the viewer to provide: files, headers,
-    spectros, ensure_spectros_loaded, _header_extent, _header_scan_angle,
+    spectros, ensure_spectros_loaded, _header_extent, _header_scan_angle (display),
+    _header_frame_angle (geometry),
     _header_datetime_dt, _map_spec_to_pixels, _get_filtered_channel_array.
     """
 
@@ -445,7 +446,8 @@ class ReportController:
                 ypix = int(header.get("yPixel", xpix))
             except Exception:
                 xpix = ypix = 128
-            angle = float(viewer._header_scan_angle(header) or 0.0)
+            recorded_angle = float(viewer._header_scan_angle(header) or 0.0)
+            angle = float(viewer._header_frame_angle(header) or 0.0)
             try:
                 extent = viewer._header_extent(header)
             except Exception:
@@ -486,7 +488,7 @@ class ReportController:
                 # (contact sheet, overview, grid anchor pane).
                 "topo": panels[0]["data"] if panels else None,
                 "topo_unit": panels[0]["unit"] if panels else "",
-                "meta": _image_meta_summary(header, xpix, ypix, angle),
+                "meta": _image_meta_summary(header, xpix, ypix, recorded_angle),
             })
 
         # Sequence members must render as panels in the report even when the
