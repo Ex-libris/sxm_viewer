@@ -20,6 +20,7 @@ _on_spectro_thumb_context_menu`` is a one-line shim into
 from __future__ import annotations
 
 import io
+import os
 import itertools
 from pathlib import Path
 
@@ -307,6 +308,141 @@ def _spectro_caption(specs, channel):
 
 
 # ---------------------------------------------------------------------------
+# shared spectrum section: any place a spectrum is drawn (preview and
+# thumbnail markers, plot curves, browser rows) offers the same actions,
+# so the raw file is always one right-click away
+# ---------------------------------------------------------------------------
+MAX_SPECTRUM_SUBMENUS = 25
+
+
+def _is_matrix(viewer, spec):
+    """Grid point? The viewer's own test: single .dat files can carry a
+    matrix_index too, so that alone does not make a spectrum a grid point."""
+    try:
+        return bool(viewer._is_matrix_spec(spec))
+    except Exception:
+        return bool(spec.get("matrix_dataset"))
+
+
+def spectrum_label(spec, viewer=None):
+    """Menu label of one spectrum: its file name (grid points say so)."""
+    name = Path(str(spec.get("path") or "")).name or "spectrum"
+    if _is_matrix(viewer, spec):
+        return f"{name} (grid)"
+    return name
+
+
+def spectra_under_marker(viewer, specs, file_key=""):
+    """Every spectrum the hit markers stand for, nearest first.
+
+    A point marker can stand for several files taken at one position (a
+    stack or site), so each hit is expanded to its members. Grid points are
+    listed once per grid file: the file is what the menu is about.
+    """
+    controller = getattr(viewer, "spectro_compare_controller", None)
+    out, seen = [], set()
+    for spec in specs or []:
+        if not isinstance(spec, dict):
+            continue
+        members = [spec]
+        if controller is not None and not _is_matrix(viewer, spec):
+            try:
+                members = controller.site_specs_for_popup(spec, file_key=file_key) or [spec]
+            except Exception:
+                members = [spec]
+        for member in members:
+            if _is_matrix(viewer, member):
+                ident = ("grid", str(member.get("path") or ""))
+            else:
+                ident = None
+                if controller is not None:
+                    try:
+                        ident = controller.spec_identity_key(member)
+                    except Exception:
+                        ident = None
+                ident = ident or str(member.get("path") or id(member))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            out.append(member)
+    return out
+
+
+def add_spectrum_actions(viewer, menu, spec, *, parent=None, include_open=True, show_on_image=True):
+    """Open / Show on image / metadata / Source file for one spectrum."""
+    parent = parent or viewer
+    if include_open and hasattr(viewer, "_open_spectroscopy_popup"):
+        label = "Open in Grid Map Explorer" if _is_matrix(viewer, spec) else "Open spectrum"
+        menu.addAction(label).triggered.connect(lambda _=False, s=spec: viewer._open_spectroscopy_popup(s))
+    if show_on_image and hasattr(viewer, "reveal_spectroscopy_source"):
+        act = menu.addAction("Show on image")
+        act.setEnabled(bool(spec.get("image_key") or spec.get("primary_image_key")))
+        act.triggered.connect(lambda _=False, s=spec: viewer.reveal_spectroscopy_source(s))
+    if hasattr(viewer, "show_spectroscopy_details"):
+        menu.addAction("Show metadata in Details").triggered.connect(
+            lambda _=False, s=spec: viewer.show_spectroscopy_details(s))
+    add_source_file_menu(menu, spec.get("path"), parent,
+                         title="Grid file" if _is_matrix(viewer, spec) else "Source file")
+
+
+def add_spectra_section(viewer, menu, specs, *, parent=None, first=False,
+                        include_open=True, show_on_image=True):
+    """A titled section for the spectra under the cursor; False when none.
+
+    One spectrum: its actions inline. Several: Compare plus one submenu per
+    file (capped at ``MAX_SPECTRUM_SUBMENUS``).
+    """
+    specs = [s for s in specs or [] if isinstance(s, dict)]
+    if not specs:
+        return False
+    if len(specs) == 1:
+        spec = specs[0]
+        section(menu, f"Spectrum: {spectrum_label(spec, viewer)}", first=first)
+        add_spectrum_actions(viewer, menu, spec, parent=parent,
+                             include_open=include_open, show_on_image=show_on_image)
+        return True
+    section(menu, f"{len(specs)} spectra here", first=first)
+    singles = [s for s in specs if not _is_matrix(viewer, s)]
+    if len(singles) >= 2:
+        menu.addAction(f"Compare these ({len(singles)})...").triggered.connect(
+            lambda _=False, ss=list(singles): spectro_popups._open_spectroscopy_compare_popup(viewer, ss))
+    for spec in specs[:MAX_SPECTRUM_SUBMENUS]:
+        sub = menu.addMenu(spectrum_label(spec, viewer))
+        sub.setToolTipsVisible(True)
+        sub.setToolTip(str(spec.get("path") or ""))
+        add_spectrum_actions(viewer, sub, spec, parent=parent, show_on_image=show_on_image)
+    hidden = len(specs) - MAX_SPECTRUM_SUBMENUS
+    if hidden > 0:
+        more = menu.addAction(f"... {hidden} more (use Compare or the browser)")
+        more.setEnabled(False)
+    return True
+
+
+def add_source_files_submenu(menu, paths, parent, *, title="Source files"):
+    """One Source-file submenu per distinct path (plot windows with several curves)."""
+    unique, seen = [], set()
+    for path in paths or []:
+        text = str(path or "").strip()
+        if not text or text == ".":
+            continue
+        # The same file can arrive as "C:/a/b.dat" and "C:\\a\\b.dat".
+        key = os.path.normcase(os.path.normpath(text))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(text)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return add_source_file_menu(menu, unique[0], parent)
+    sub = menu.addMenu(f"{title} ({len(unique)})")
+    sub.setToolTipsVisible(True)
+    for path in unique[:MAX_SPECTRUM_SUBMENUS]:
+        add_source_file_menu(sub, path, parent, title=Path(path).name)
+    return sub
+
+
+# ---------------------------------------------------------------------------
 # menu
 # ---------------------------------------------------------------------------
 def build_spectro_thumb_context_menu(viewer, label_widget):
@@ -338,6 +474,10 @@ def build_spectro_thumb_context_menu(viewer, label_widget):
     menu.addAction("Position summary").triggered.connect(
         lambda _=False: viewer._open_spectro_summary_for_site(spec, file_key=image_key, quiet=True))
     menu.addAction("Show metadata in Details").triggered.connect(lambda _=False: viewer.show_spectroscopy_details(spec))
+    if hasattr(viewer, "reveal_spectroscopy_source"):
+        show_act = menu.addAction("Show on image")
+        show_act.setEnabled(bool(image_key))
+        show_act.triggered.connect(lambda _=False: viewer.reveal_spectroscopy_source(spec))
 
     # ---- Display
     channels = thumbnail_ui._spectro_available_channels(spec)

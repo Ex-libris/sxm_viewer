@@ -32,6 +32,7 @@ from ..._shared import (
 )
 from ..plot_typography import add_font_menu_action, normalize_font_family, apply_text_style, apply_qfont_style
 from ..system_open import add_source_file_menu
+from ..menu_kit import section as menu_section
 from ..figure_layout_presets import (
     iter_figure_layout_presets,
     get_figure_layout_preset,
@@ -2843,7 +2844,12 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         save_pdf_act = save_menu.addAction("PDF (vector)...")
         if hasattr(self.viewer, "reveal_spectroscopy_source"):
             menu.addAction("Show on image", self._on_show_on_image)
-        add_source_file_menu(menu, self.spec.get("path"), self)
+        # Traces added to this window come from other files: list them all.
+        from ..viewer import spectro_menu
+        spectro_menu.add_source_files_submenu(
+            menu,
+            [self.spec.get("path")] + [e.get("spec_path") for e in (self._curve_entries or [])],
+            self)
         add_font_menu_action(
             menu,
             self,
@@ -10715,8 +10721,59 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self._minima_artists = artists
         self.canvas.draw_idle()
 
+    def _curve_spec_at(self, pos, tol_px=8.0):
+        """Spectrum of the plotted curve nearest to ``pos`` (canvas widget
+        coordinates), within ``tol_px`` screen pixels; None otherwise."""
+        ax = getattr(self, "ax", None)
+        if ax is None or not self._line_map:
+            return None
+        try:
+            ratio = float(getattr(self.canvas, "device_pixel_ratio", 0) or self.canvas.devicePixelRatioF() or 1.0)
+            px = float(pos.x()) * ratio
+            py = (float(self.canvas.height()) - float(pos.y())) * ratio
+        except Exception:
+            return None
+        best_id, best_d = None, None
+        for spec_id, line in self._line_map.items():
+            try:
+                if not line.get_visible():
+                    continue
+                pts = ax.transData.transform(np.asarray(line.get_xydata(), dtype=float))
+            except Exception:
+                continue
+            pts = pts[np.all(np.isfinite(pts), axis=1)]
+            if len(pts) == 0:
+                continue
+            if len(pts) == 1:
+                d = float(np.hypot(pts[0, 0] - px, pts[0, 1] - py))
+            else:
+                # Distance to the polyline's segments, not just its samples.
+                a, b = pts[:-1], pts[1:]
+                ab = b - a
+                denom = np.einsum("ij,ij->i", ab, ab)
+                denom[denom == 0] = 1.0
+                t = np.clip(np.einsum("ij,ij->i", np.array([px, py]) - a, ab) / denom, 0.0, 1.0)
+                proj = a + ab * t[:, None]
+                d = float(np.min(np.hypot(proj[:, 0] - px, proj[:, 1] - py)))
+            if best_d is None or d < best_d:
+                best_id, best_d = spec_id, d
+        if best_id is None or best_d > float(tol_px) * ratio:
+            return None
+        return self._spec_by_id(best_id)
+
     def _on_compare_canvas_menu(self, pos):
+        from ..viewer import spectro_menu
         menu = QtWidgets.QMenu(self)
+        menu.setToolTipsVisible(True)
+        # Right-click on a curve: that spectrum's actions (open, show on
+        # image, metadata, raw file) first, then the plot menu.
+        curve_spec = self._curve_spec_at(pos)
+        if curve_spec and self.viewer is not None:
+            try:
+                if spectro_menu.add_spectra_section(self.viewer, menu, [curve_spec], parent=self, first=True):
+                    menu_section(menu, "Plot")
+            except Exception:
+                pass
         preset_menu = menu.addMenu("Figure preset")
         preset_actions = {}
         for preset in iter_figure_layout_presets():
@@ -10949,6 +11006,9 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         width_inc_act = width_menu.addAction("Increase")
         width_dec_act = width_menu.addAction("Decrease")
         reset_act = style_menu.addAction("Reset style")
+        menu.addSeparator()
+        spectro_menu.add_source_files_submenu(
+            menu, [s.get("path") for s in self.specs if isinstance(s, dict)], self)
         action = menu.exec_(self.canvas.mapToGlobal(pos))
         if action in preset_actions:
             self._apply_figure_preset(preset_actions[action])

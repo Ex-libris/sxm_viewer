@@ -1251,6 +1251,7 @@ class SXMGridViewer(QtWidgets.QWidget):
         preview_panel.setLayout(preview_panel_layout)
         self.preview_canvas.set_value_callback(self._on_preview_value)
         self.preview_canvas.set_spectra_click_callback(self._on_preview_spec_click)
+        self.preview_canvas.set_spectrum_menu_callback(self._populate_spectrum_marker_menu)
         self.preview_canvas.set_spectra_compare_all_callback(
             lambda file_key: self.spectro_compare_controller.open_all_specs_popup(file_key)
         )
@@ -9289,16 +9290,46 @@ QLabel:hover {{
     def _handle_spec_marker_click(self, label_widget, event):
         if getattr(event, 'button', None) and event.button() != QtCore.Qt.LeftButton:
             return False
-        if not self.show_spectra:
+        hit_info = self._spec_marker_hit(label_widget, event.pos())
+        if hit_info is None:
             return False
+        file_key = str(label_widget.property("file_path"))
+        if hit_info.get('label') == 'badge':
+            self._open_spectro_summary_for_file(file_key)
+            return True
+        # Note: the 'stack-badge' (Z-stack icon) marker deliberately falls
+        # through to the same generic activation path as clicking the point
+        # marker below it - both used to lead to different dialogs (site
+        # summary browser vs. Z-series comparison plot), which was
+        # confusing since they represent the same site. _handle_activation
+        # already opens the Z-series comparison popup for any spec with
+        # xy_stack_count > 1, so a plain marker/kind lookup handles it.
+        mods = QtCore.Qt.NoModifier
+        if event is not None:
+            try:
+                mods = event.modifiers()
+            except Exception:
+                mods = QtCore.Qt.NoModifier
+        spec = hit_info.get('spec')
+        controller = getattr(self, "spectro_compare_controller", None)
+        if controller:
+            is_matrix = hit_info.get('kind') == 'matrix'
+            if controller.handle_marker_click(spec, file_key, is_matrix, mods):
+                return True
+        return False
+
+    def _spec_marker_hit(self, label_widget, pos):
+        """The spectroscopy marker of an image thumbnail under ``pos`` (label
+        coordinates), or None. Used by clicks and the right-click menu."""
+        if not self.show_spectra:
+            return None
         markers = label_widget.property("spec_markers") or []
         if not markers:
-            return False
-        coords = self._label_pos_to_pix_coords(label_widget, event.pos())
+            return None
+        coords = self._label_pos_to_pix_coords(label_widget, pos)
         if coords is None:
-            return False
+            return None
         x, y = coords
-        file_key = str(label_widget.property("file_path"))
         hit_info = None
         best_area = None
         fallback = None
@@ -9333,31 +9364,15 @@ QLabel:hover {{
                 fallback = info
         if hit_info is None and fallback is not None and best_d2 is not None and best_d2 <= tol2:
             hit_info = fallback
-        if hit_info is None:
-            return False
-        if hit_info.get('label') == 'badge':
-            self._open_spectro_summary_for_file(file_key)
-            return True
-        # Note: the 'stack-badge' (Z-stack icon) marker deliberately falls
-        # through to the same generic activation path as clicking the point
-        # marker below it - both used to lead to different dialogs (site
-        # summary browser vs. Z-series comparison plot), which was
-        # confusing since they represent the same site. _handle_activation
-        # already opens the Z-series comparison popup for any spec with
-        # xy_stack_count > 1, so a plain marker/kind lookup handles it.
-        mods = QtCore.Qt.NoModifier
-        if event is not None:
-            try:
-                mods = event.modifiers()
-            except Exception:
-                mods = QtCore.Qt.NoModifier
-        spec = hit_info.get('spec')
-        controller = getattr(self, "spectro_compare_controller", None)
-        if controller:
-            is_matrix = hit_info.get('kind') == 'matrix'
-            if controller.handle_marker_click(spec, file_key, is_matrix, mods):
-                return True
-        return False
+        return hit_info
+
+    def _populate_spectrum_marker_menu(self, menu, specs, view=None, parent=None):
+        """Spectrum section at the top of an image's right-click menu when the
+        click is on spectroscopy markers (preview canvases and thumbnails)."""
+        file_key = str((view or {}).get("path") or "") if isinstance(view, dict) else str(view or "")
+        members = viewer_spectro_menu.spectra_under_marker(self, specs, file_key=file_key)
+        return viewer_spectro_menu.add_spectra_section(
+            self, menu, members, parent=parent or self, first=True, show_on_image=False)
 
     def _handle_spec_hover(self, label_widget, event):
         if not self.show_spectra:

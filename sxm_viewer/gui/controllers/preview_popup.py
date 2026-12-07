@@ -648,6 +648,8 @@ def spawn_preview_popup(owner, views, title=None, *, show_immediately=True, rest
     canvas.set_views_callback(_on_popup_canvas_state_changed)
     if hasattr(owner, "_on_preview_spec_click"):
         canvas.set_spectra_click_callback(owner._on_preview_spec_click)
+    if hasattr(owner, "_populate_spectrum_marker_menu"):
+        canvas.set_spectrum_menu_callback(owner._populate_spectrum_marker_menu)
     if hasattr(owner, "spectro_compare_controller"):
         canvas.set_spectra_compare_all_callback(
             lambda file_key: owner.spectro_compare_controller.open_all_specs_popup(file_key)
