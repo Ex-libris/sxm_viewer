@@ -10,6 +10,7 @@ from ..._shared import (
     QPainter,
     Path,
     OrderedDict,
+    log_status,
 )
 from PyQt5.QtWidgets import QLabel, QTreeWidget, QTreeWidgetItem
 from . import popups as spectro_popups
@@ -1051,12 +1052,22 @@ def _on_spectro_browser_context_menu(viewer, pos):
         return
     kind = str(payload.get("kind") or "")
     menu = QtWidgets.QMenu(tree)
+    menu.setToolTipsVisible(True)
 
     open_action = QtWidgets.QAction("Open", menu)
     open_action.triggered.connect(lambda _=False, item=item: _open_browser_item(viewer, item))
     menu.addAction(open_action)
 
     specs = _browser_payload_specs(payload)
+    if specs:
+        # The row's spectra: show on image, metadata and the raw file(s).
+        from ..viewer import spectro_menu
+        try:
+            spectro_menu.add_spectra_section(
+                viewer, menu, spectro_menu.spectra_under_marker(viewer, specs),
+                parent=tree, include_open=len(specs) > 1)
+        except Exception as exc:
+            log_status(f"[Spectro browser] spectrum section failed: {exc}")
     if kind in {"site", "spec"} and specs:
         menu.addSeparator()
         current_image_key = ""

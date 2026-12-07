@@ -378,6 +378,7 @@ class MultiPreviewCanvas(FigureCanvas):
         self._show_spectra_overlays = True
         self._spectra_points = {}
         self._spectra_click_cb = None
+        self._spectrum_menu_cb = None
         self._spectra_compare_all_callback = None
         self._zoom_reset_limits = {}
         self.angle_enabled = False
@@ -2271,6 +2272,12 @@ class MultiPreviewCanvas(FigureCanvas):
         """Register a callback for spectroscopy marker clicks (spec, event)."""
         self._spectra_click_cb = cb
 
+    def set_spectrum_menu_callback(self, cb):
+        """Register ``cb(menu, specs, view, canvas) -> bool``: fills the top of
+        the right-click menu when the click is on spectroscopy markers
+        (``specs`` nearest first) and returns True when it added a section."""
+        self._spectrum_menu_cb = cb
+
     def set_spectra_compare_all_callback(self, cb):
         """Register a callback(file_key) for the "Compare all spectra on
         this image" context-menu action."""
@@ -3652,19 +3659,21 @@ class MultiPreviewCanvas(FigureCanvas):
         self._highlight_pulse_strength = float(strength) if strength else 1.0
         self.draw_idle()
 
-    def _hit_spectrum_point(self, event):
-        """Return the nearest spectrum under the cursor if within a small pixel radius."""
-        if event is None or event.inaxes is None:
-            return None
+    def _hit_spectrum_points(self, event, radius_px=12.0):
+        """Every spectrum whose marker is within ``radius_px`` of the cursor,
+        nearest first (ties keep drawing order). Markers of spectra taken at
+        one position coincide, so a click can be on several at once."""
+        if event is None or getattr(event, "inaxes", None) is None:
+            return []
         pts = self._spectra_points.get(event.inaxes) or []
         if not pts:
-            return None
+            return []
         try:
             ex, ey = float(event.x), float(event.y)
         except Exception:
-            return None
-        best = None
-        best_d2 = None
+            return []
+        limit = float(radius_px) ** 2
+        hits = []
         for x, y, spec in pts:
             try:
                 sx, sy = event.inaxes.transData.transform((x, y))
@@ -3673,15 +3682,16 @@ class MultiPreviewCanvas(FigureCanvas):
             dx = sx - ex
             dy = sy - ey
             d2 = dx * dx + dy * dy
-            if best_d2 is None or d2 < best_d2:
-                best_d2 = d2
-                best = spec
-        if best is None:
-            return None
+            if d2 <= limit:
+                hits.append((d2, spec))
+        hits.sort(key=lambda h: h[0])
+        return [spec for _d2, spec in hits]
+
+    def _hit_spectrum_point(self, event):
+        """Return the nearest spectrum under the cursor if within a small pixel radius."""
         # 12px radius for reliable clicks
-        if best_d2 is not None and best_d2 <= 144.0:
-            return best
-        return None
+        hits = self._hit_spectrum_points(event, radius_px=12.0)
+        return hits[0] if hits else None
 
     def _update_molecule_artists(self):
         """Update positions of existing molecule artists without full redraw."""
@@ -9944,7 +9954,17 @@ class MultiPreviewCanvas(FigureCanvas):
         except Exception:
             pass
         ctx = {"canvas": self, "view": view}
-        section(menu, self._context_menu_title(view), first=True)
+        # Right-click on spectroscopy markers: their actions (open, metadata,
+        # raw file) come first, then the image's own menu as usual.
+        spectrum_section = False
+        if callable(self._spectrum_menu_cb):
+            spec_hits = self._hit_spectrum_points(event)
+            if spec_hits:
+                try:
+                    spectrum_section = bool(self._spectrum_menu_cb(menu, spec_hits, view, self))
+                except Exception as exc:
+                    log_status(f"[Image menu] spectrum section failed: {exc}")
+        section(menu, self._context_menu_title(view), first=not spectrum_section)
 
         # ---------------- Display
         section(menu, "Display")

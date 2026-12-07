@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..._shared import QtWidgets, log_status
+from ..._shared import QtGui, QtWidgets, log_status
 from ...processing.filters import FILTER_DEFINITIONS, _gaussian_available
 from ...config import save_config
 from .. import cmap_menu, drift_animation
@@ -214,6 +214,31 @@ def _has_spectro_selection(viewer):
                 or getattr(viewer, "_multi_spectro_popups", None))
 
 
+def _add_marker_spectrum_section(viewer, menu, label_widget, file_key):
+    """When the right-click is on a spectroscopy marker of the thumbnail, put
+    that spectrum's actions (open, metadata, raw file) first.
+
+    The cursor is read here rather than taken from the menu request: the
+    caption under the image raises the same request in its own coordinates.
+    """
+    if not hasattr(viewer, "_spec_marker_hit"):
+        return False
+    try:
+        local = label_widget.mapFromGlobal(QtGui.QCursor.pos())
+        if not label_widget.rect().contains(local):
+            return False
+        hit = viewer._spec_marker_hit(label_widget, local)
+    except Exception:
+        return False
+    if not hit or hit.get("label") == "badge" or not isinstance(hit.get("spec"), dict):
+        return False
+    try:
+        return bool(viewer._populate_spectrum_marker_menu(menu, [hit["spec"]], file_key, viewer))
+    except Exception as exc:
+        log_status(f"[Thumb menu] spectrum section failed: {exc}")
+        return False
+
+
 def build_thumb_context_menu(viewer, label_widget):
     fp = str(label_widget.property("file_path"))
     # A multi-selection plus the clicked thumbnail, in grid order.
@@ -222,7 +247,9 @@ def build_thumb_context_menu(viewer, label_widget):
     menu = QtWidgets.QMenu(viewer)
     menu.setToolTipsVisible(True)
 
-    section(menu, Path(fp).name if len(targets) == 1 else f"{len(targets)} images selected", first=True)
+    spectrum_section = _add_marker_spectrum_section(viewer, menu, label_widget, fp)
+    section(menu, Path(fp).name if len(targets) == 1 else f"{len(targets)} images selected",
+            first=not spectrum_section)
     all_starred = all(str(p) in viewer.starred for p in targets)
     star = menu.addAction(("Remove star" if all_starred else "★ Star") + "  (S)")
     star.setToolTip("Mark as favourite - view only starred images with Ctrl+Alt+F or "

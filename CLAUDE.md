@@ -492,6 +492,24 @@ dialog to open:
   `_build_spectro_sites`, `_annotate_xy_stacks`) that groups spectra into
   "sites"/"stacks" before `SpectroCompareController` opens a popup for them.
 - `gui/spectroscopy/overlays.py` — marker/badge drawing (see Overlays above).
+- **Right-click on any representation of a spectrum** gives the same
+  actions (open, show on image, metadata in Details, Source file → show in
+  file manager / open in text editor / copy path), built by one helper:
+  `gui/viewer/spectro_menu.add_spectra_section(viewer, menu, specs)`
+  (one spectrum inline; several → Compare + one submenu per file).
+  `spectra_under_marker` expands a marker hit to the files it stands for
+  (stack/site members; grid points once per grid file). Wired into: preview
+  and pop-out canvases (`set_spectrum_menu_callback`, marker hit-test
+  `_hit_spectrum_points` returns *all* markers within 12 px - spectra at one
+  position coincide), image thumbnails (`thumb_menu._add_marker_spectrum_section`
+  via `viewer._spec_marker_hit`, the same hit-test as left-clicks; reads
+  `QCursor.pos()` because the caption raises the menu in its own
+  coordinates), the comparison plot (`_curve_spec_at`, curve under the
+  cursor) and the spectroscopy browser. Plot windows also list every
+  curve's file (`add_source_files_submenu`). New places that draw a
+  spectrum should use the same helper rather than their own actions.
+  Import `spectro_menu` locally from `gui/dialogs` and `gui/spectroscopy`:
+  it imports `spectroscopy.popups`, which imports the dialogs.
 - **"Compare All Spectra on This Image (N)…"** —
   `SpectroCompareController.open_all_specs_popup(file_key)` gathers every
   non-matrix point spectrum assigned to one image (`all_specs_for_image`;

@@ -4,6 +4,14 @@ Notable changes to SXM Viewer. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+- **Spectra: right-click wherever they are drawn**: a right-click on a
+  spectroscopy marker in the preview, a pop-out or an image thumbnail now
+  puts that spectrum first in the menu - Open, Show metadata in Details and
+  Source file (Show in file manager, Open in text editor, Copy file path).
+  Markers of spectra taken at one position list every file, with Compare.
+  The same works on a curve of a comparison plot and on rows of the
+  spectroscopy browser (plus Show on image). Comparison plots and Spectrum
+  windows holding several traces list the source file of every curve.
 - **Fix: spectroscopy positions on rotated Anfatec scans**: markers on
   thumbnails, the preview, insets, the frame minimap, grid maps and reports
   were drawn at the mirror-rotated position whenever the scan Angle was not
