@@ -3596,8 +3596,11 @@ class MultiPreviewCanvas(FigureCanvas):
                 ys_m = [p[1] for p in members]
                 rx_lo, rx_hi = min(xs_m), max(xs_m)
                 ry_lo, ry_hi = min(ys_m), max(ys_m)
-                pad_x = max((rx_hi - rx_lo) * 0.03, abs(rx_hi) * 0.005 + 1e-9)
-                pad_y = max((ry_hi - ry_lo) * 0.03, abs(ry_hi) * 0.005 + 1e-9)
+                # Pad relative to the image, not to the coordinate value:
+                # on an image far from the origin (x ~ 400 nm) that made a
+                # small footprint a large shaded square.
+                pad_x = max((rx_hi - rx_lo) * 0.03, abs(x1 - x0) * 0.005 + 1e-9)
+                pad_y = max((ry_hi - ry_lo) * 0.03, abs(y1 - y0) * 0.005 + 1e-9)
                 rect = patches.Rectangle(
                     (rx_lo - pad_x, ry_lo - pad_y),
                     (rx_hi - rx_lo) + 2 * pad_x,

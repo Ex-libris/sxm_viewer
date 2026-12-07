@@ -108,6 +108,12 @@ def parse_spectroscopy_file(path: Path | str) -> List[Dict[str, object]]:
         else:
             header_tokens = _split_header_columns(raw_line)
     _flush()
+    guessed = [bool(spec.pop("_matrix_index_guessed", False)) for spec in specs]
+    if len(specs) == 1 and guessed[0]:
+        # One spectrum per file (Anfatec "..._0007.dat"): the number in the
+        # name is not a grid index. Left set, it made the preview draw the
+        # spectrum as a one-point grid footprint once it was opened.
+        specs[0]["matrix_index"] = None
     return specs
 
 
@@ -477,6 +483,7 @@ def _extract_meta(meta: Dict[str, object], path: Path, block_idx: int) -> Dict[s
     matrix_index = meta.get("matrix_index")
     if matrix_index is None:
         matrix_index = _guess_index_from_name(path, block_idx)
+        info["_matrix_index_guessed"] = True
     info["matrix_index"] = _maybe_int(matrix_index)
     return info
 
@@ -632,6 +639,306 @@ def _constant_axis_value(values: np.ndarray, tol_nm: float = 1e-3) -> Optional[f
     return None
 
 
+# ---------------------------------------------------------------------------
+# SXM "point" Matrix files
+#
+# When SXM saves an image it also writes ``<image><Channel>_Matrix.dat``, one
+# file per channel, holding the point spectra taken since the previous image:
+# columns time, dz, Bias and one column per point, the point's x / y in the
+# first two rows. They are the same spectra as the ``.dat`` files (checked on
+# Au(111) 2026-12-02: image 26's point = 0007.dat, image 25's = 0004-0006),
+# regrouped per channel. Only a set of points that forms a rectangular grid
+# is a grid map; anything else is read as one multi-channel spectrum per
+# point, all channel files of the image together, returned by the first
+# file (by name) - the other channel files return nothing, so each point is
+# loaded once. ``consolidate_matrix_copies`` then folds points that copy a
+# ``.dat`` spectrum into it.
+# ---------------------------------------------------------------------------
+_TRACE_FINGERPRINT_SAMPLES = 16
+_FINGERPRINT_SKIP = {"bias", "time", "dz", "v"}
+
+
+def _read_matrix_table(path: Path) -> Dict[str, object]:
+    """Columns of a Matrix ``.dat`` file: header tokens, point x / y, the
+    time / dz / bias columns and the (rows x points) data block."""
+    text = _read_text(path).replace("\r", "\n")
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if len(lines) < 4:
+        raise MatrixDatError(path, "Matrix .dat file must include header, coordinate, and data rows.")
+    header_tokens = lines[0].split("\t")
+    coord_tokens = lines[1].split("\t")
+    if len(header_tokens) < 4 or len(coord_tokens) < 4:
+        raise MatrixDatError(path, "Matrix header rows must contain time/dz/bias and >=1 coordinate entry.")
+    try:
+        xs = [float(tok) for tok in header_tokens[3:]]
+        ys = [float(tok) for tok in coord_tokens[3:]]
+    except Exception:
+        raise MatrixDatError(path, "Non-numeric X/Y coordinate entries.")
+    if not xs or len(xs) != len(ys):
+        raise MatrixDatError(path, "X/Y coordinate lengths differ.")
+    table = []
+    for idx, line in enumerate(lines[2:], start=3):
+        tokens = line.split("\t")
+        if len(tokens) < 3 + len(xs):
+            raise MatrixDatError(path, f"Row {idx} has insufficient columns for {len(xs)} pixels.")
+        try:
+            table.append([float(tok) for tok in tokens[: 3 + len(xs)]])
+        except Exception:
+            raise MatrixDatError(path, f"Non-numeric data encountered in row {idx}.")
+    arr = np.asarray(table, dtype=float)
+    return {
+        "header_tokens": header_tokens,
+        "x": np.asarray(xs, dtype=float),
+        "y": np.asarray(ys, dtype=float),
+        "time": arr[:, 0],
+        "dz": arr[:, 1],
+        "bias": arr[:, 2],
+        "data": arr[:, 3:],
+    }
+
+
+def _matrix_coords_form_grid(xs, ys) -> bool:
+    """True when the (deduplicated) points form a rectangular grid of more
+    than one point - the same test the grid reader applies below."""
+    seen = set()
+    pts = []
+    for xv, yv in zip(xs, ys):
+        key = (round(float(xv), 9), round(float(yv), 9))
+        if key not in seen:
+            seen.add(key)
+            pts.append(key)
+    if len(pts) <= 1:
+        return False
+    x_arr = np.asarray([p[0] for p in pts])
+    y_arr = np.asarray([p[1] for p in pts])
+    for decimals in range(6, -3, -1):
+        cols = np.unique(np.round(x_arr, decimals)).size
+        rows = np.unique(np.round(y_arr, decimals)).size
+        if cols > 0 and rows > 0 and cols * rows == len(pts):
+            return True
+    return False
+
+
+def _matrix_point_siblings(path: Path):
+    """``(image_key, [(path, channel_label), ...])``: the Matrix files of the
+    same image, sorted by name (``path`` itself included)."""
+    base, code, _label = parse_matrix_filename(path.name)
+    key, own_display = matrix_dataset_key(base, code)
+    siblings = []
+    try:
+        candidates = sorted(path.parent.glob("*_[Mm]atrix.dat"), key=lambda p: p.name.lower())
+    except Exception:
+        candidates = [path]
+    for cand in candidates:
+        b, c, _l = parse_matrix_filename(cand.name)
+        k, display = matrix_dataset_key(b, c)
+        if k == key:
+            siblings.append((cand, display or c or cand.stem))
+    if not any(Path(p) == path for p, _ in siblings):
+        siblings.append((path, own_display or code or path.stem))
+        siblings.sort(key=lambda item: Path(item[0]).name.lower())
+    return key, siblings
+
+
+def _parse_matrix_point_files(path: Path) -> List[Dict[str, object]]:
+    """One multi-channel spectrum per point from all channel files of the
+    image that share this file's points; empty unless ``path`` is the first
+    of those files (see the section comment)."""
+    own = _read_matrix_table(path)
+    image_key, siblings = _matrix_point_siblings(path)
+    tables = []
+    for sib_path, label in siblings:
+        try:
+            table = own if Path(sib_path) == path else _read_matrix_table(Path(sib_path))
+        except Exception:
+            continue
+        same_points = (
+            table["data"].shape == own["data"].shape
+            and np.allclose(table["x"], own["x"], atol=1e-6)
+            and np.allclose(table["y"], own["y"], atol=1e-6)
+        )
+        if same_points:
+            tables.append((Path(sib_path), label, table))
+    if not tables or tables[0][0] != path:
+        return []
+    bias_axis, axis_label, axis_unit = _normalize_bias_axis(own["bias"].copy(), own["header_tokens"])
+    channel_paths = [str(p) for p, _label, _t in tables]
+    mtime = _mtime(path)
+    specs: List[Dict[str, object]] = []
+    for col in range(own["data"].shape[1]):
+        channels: Dict[str, np.ndarray] = {}
+        unit_map: Dict[str, str] = {}
+        for _p, label, table in tables:
+            name = str(label)
+            channels[name] = table["data"][:, col].copy()
+            unit = guess_channel_unit(name)
+            if unit:
+                unit_map[name] = unit
+        first = next(iter(channels.values()))
+        channels["bias"] = bias_axis.copy()
+        channels["dz"] = own["dz"].copy()
+        channels["time"] = own["time"].copy()
+        specs.append({
+            "path": str(path),
+            "V": bias_axis.copy(),
+            "channels": channels,
+            "data": (bias_axis.copy(), first),
+            "x": float(own["x"][col]),
+            "y": float(own["y"][col]),
+            "time": mtime,
+            "matrix_file": False,
+            "matrix_dataset": None,
+            "matrix_index": None,
+            "grid_cols": None,
+            "grid_rows": None,
+            "matrix_point_list": True,
+            "matrix_points_key": image_key,
+            "matrix_point_index": int(col),
+            "channel_paths": channel_paths,
+            "unit_map": unit_map,
+            "AxisLabel": axis_label,
+            "AxisUnit": axis_unit,
+            "AxisChoices": [{"key": "bias", "label": axis_label, "unit": axis_unit, "values": bias_axis.copy()}],
+            "AltAxis": None,
+            "AltAxisLabel": None,
+            "AltAxisUnit": None,
+        })
+    return specs
+
+
+def _normalize_channel_key(name) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def trace_fingerprint(spec: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """A few evenly spaced samples of each measured channel, small enough
+    to keep with a spectrum's metadata; used to recognise the same spectrum
+    saved in two files (``fingerprints_match``)."""
+    channels = spec.get("channels") if isinstance(spec, dict) else None
+    if not isinstance(channels, dict):
+        return None
+    out: Dict[str, List[float]] = {}
+    length = None
+    for name, values in channels.items():
+        if _normalize_channel_key(name) in _FINGERPRINT_SKIP:
+            continue
+        try:
+            arr = np.asarray(values, dtype=float).ravel()
+        except Exception:
+            continue
+        if arr.size == 0:
+            continue
+        length = int(arr.size) if length is None else length
+        idx = np.unique(np.linspace(0, arr.size - 1, min(_TRACE_FINGERPRINT_SAMPLES, arr.size)).astype(int))
+        out[str(name)] = [float(v) for v in arr[idx]]
+    if not out:
+        return None
+    return {"n": int(length or 0), "ch": out}
+
+
+def fingerprints_match(a, b, *, rtol: float = 1e-4) -> bool:
+    """Same trace length and every measured channel both have agrees within
+    ``rtol`` of the channel's scale (Matrix files round to 6 significant
+    digits); at least one such channel must vary, so two flat traces never
+    match on their own."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if not a.get("n") or int(a.get("n") or 0) != int(b.get("n") or 0):
+        return False
+    ch_a = {_normalize_channel_key(k): v for k, v in (a.get("ch") or {}).items()}
+    ch_b = {_normalize_channel_key(k): v for k, v in (b.get("ch") or {}).items()}
+    varying = False
+    for key in [k for k in ch_a if k in ch_b]:
+        va = np.asarray(ch_a[key], dtype=float)
+        vb = np.asarray(ch_b[key], dtype=float)
+        if va.shape != vb.shape or va.size == 0:
+            return False
+        scale = max(float(np.max(np.abs(va))), float(np.max(np.abs(vb))))
+        if not np.allclose(va, vb, rtol=rtol, atol=rtol * scale + 1e-300):
+            return False
+        if float(np.ptp(va)) > rtol * scale:
+            varying = True
+    return varying
+
+
+def consolidate_matrix_copies(specs, *, tol_nm: float = 0.05, fingerprint=None):
+    """Fold Matrix point spectra into the ``.dat`` spectra they copy.
+
+    A point (``matrix_point_list``) at the position of a ``.dat`` spectrum
+    (within ``tol_nm``) whose fingerprint matches is dropped; its channel
+    files are recorded on the ``.dat`` spectrum as ``matrix_copy_paths`` so
+    they stay reachable from its menu. Unmatched points are kept: they are
+    the spectrum. The same point returned twice (two channel files parsed
+    at different times) is kept once, the copy with more channels.
+    ``fingerprint(spec)`` supplies a missing ``trace_fingerprint`` (default:
+    the stored one). Returns the new list. ``matrix_copy_paths`` is only
+    added to, so running it again (an appended load) keeps earlier folds;
+    it is not saved in the manifest, so a folder scan starts it afresh.
+    """
+    def _fp(spec):
+        value = spec.get("trace_fingerprint")
+        if value is None and fingerprint is not None:
+            try:
+                value = fingerprint(spec)
+            except Exception:
+                value = None
+            if value is not None:
+                spec["trace_fingerprint"] = value
+        return value
+
+    def _xy(spec):
+        try:
+            return float(spec.get("x")), float(spec.get("y"))
+        except (TypeError, ValueError):
+            return None
+
+    specs = list(specs or [])
+    best_point = {}
+    for spec in specs:
+        if isinstance(spec, dict) and spec.get("matrix_point_list"):
+            key = (spec.get("matrix_points_key"), spec.get("matrix_point_index"))
+            prev = best_point.get(key)
+            if prev is None or len(spec.get("channel_paths") or []) > len(prev.get("channel_paths") or []):
+                best_point[key] = spec
+    if not best_point:
+        return specs
+    singles = []
+    for spec in specs:
+        if not isinstance(spec, dict) or spec.get("matrix_point_list"):
+            continue
+        if spec.get("matrix_dataset") or spec.get("source") == "nanonis_3ds":
+            continue
+        xy = _xy(spec)
+        if xy is not None:
+            singles.append((xy, spec))
+    kept = []
+    for spec in specs:
+        if not (isinstance(spec, dict) and spec.get("matrix_point_list")):
+            kept.append(spec)
+            continue
+        if best_point.get((spec.get("matrix_points_key"), spec.get("matrix_point_index"))) is not spec:
+            continue
+        target = None
+        xy = _xy(spec)
+        if xy is not None:
+            near = [single for (sx, sy), single in singles
+                    if abs(sx - xy[0]) <= tol_nm and abs(sy - xy[1]) <= tol_nm]
+            if near and _fp(spec) is not None:
+                for single in near:
+                    if fingerprints_match(spec.get("trace_fingerprint"), _fp(single)):
+                        target = single
+                        break
+        if target is None:
+            kept.append(spec)
+            continue
+        copies = list(target.get("matrix_copy_paths") or [])
+        for path in spec.get("channel_paths") or [spec.get("path")]:
+            if path and path not in copies:
+                copies.append(path)
+        target["matrix_copy_paths"] = copies
+    return kept
+
+
 def _parse_matrix_dat(path: Path) -> Optional[Tuple[List[Dict[str, object]], MatrixDataCube]]:
     """Return spectra and structured dataset for Omicron/Anfatec matrix ``.dat`` files."""
     name = path.name.lower()
@@ -654,6 +961,10 @@ def _parse_matrix_dat(path: Path) -> Optional[Tuple[List[Dict[str, object]], Mat
         raise MatrixDatError(path, "Missing spatial coordinates.")
     if len(xs) != len(ys):
         raise MatrixDatError(path, "X/Y coordinate lengths differ.")
+    if not _matrix_coords_form_grid(xs, ys):
+        # Single points / point lists: one multi-channel spectrum per point
+        # (see "SXM point Matrix files" above), not a grid map.
+        return _parse_matrix_point_files(path), None
     base, channel_code, channel_label = parse_matrix_filename(path.name)
     dataset_key, display_label = matrix_dataset_key(base, channel_code)
     channel_display = display_label or channel_label or Path(path).stem
@@ -817,6 +1128,9 @@ def is_matrix_file_entry(entry: Optional[Dict[str, object]]) -> bool:
     try:
         if entry.get("matrix_file"):
             return True
+        if entry.get("matrix_point_list"):
+            # Point spectra from SXM Matrix files are plain spectra.
+            return False
         path = entry.get("path")
         if not path:
             return False

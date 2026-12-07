@@ -11,7 +11,6 @@ from ..._shared import (
 )
 from ... import cmap_registry
 from ..ppt_mixin import PPTContextMenuMixin
-from ..system_open import add_source_file_menu
 from ..thumbnail_render import (
     array_to_qimage,
 )
@@ -454,10 +453,14 @@ class SpectroSummaryDialog(QtWidgets.QDialog):
         menu.addAction(open_action)
 
         specs = self._payload_specs(payload)
-        source_path = specs[0].get("path") if specs else (self._file_key if kind == "image" else None)
-        if source_path:
+        from ..viewer import spectro_menu
+        if specs:
+            source_paths = spectro_menu.spectrum_source_paths(specs[0])
+        else:
+            source_paths = [self._file_key] if kind == "image" and self._file_key else []
+        if source_paths:
             menu.addSeparator()
-            add_source_file_menu(menu, source_path, self)
+            spectro_menu.add_source_files_submenu(menu, source_paths, self)
         if kind in {"site", "spec"} and specs:
             menu.addSeparator()
             current_image_key = ""

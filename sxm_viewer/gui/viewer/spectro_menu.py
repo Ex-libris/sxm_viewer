@@ -326,6 +326,9 @@ def _is_matrix(viewer, spec):
 
 def spectrum_label(spec, viewer=None):
     """Menu label of one spectrum: its file name (grid points say so)."""
+    if spec.get("matrix_point_list") and spec.get("matrix_points_key"):
+        # An SXM Matrix point: its file is just the first of its channels.
+        return f"{spec['matrix_points_key']} point {int(spec.get('matrix_point_index') or 0) + 1} (Matrix)"
     name = Path(str(spec.get("path") or "")).name or "spectrum"
     if _is_matrix(viewer, spec):
         return f"{name} (grid)"
@@ -381,8 +384,24 @@ def add_spectrum_actions(viewer, menu, spec, *, parent=None, include_open=True, 
     if hasattr(viewer, "show_spectroscopy_details"):
         menu.addAction("Show metadata in Details").triggered.connect(
             lambda _=False, s=spec: viewer.show_spectroscopy_details(s))
-    add_source_file_menu(menu, spec.get("path"), parent,
-                         title="Grid file" if _is_matrix(viewer, spec) else "Source file")
+    paths = spectrum_source_paths(spec)
+    if len(paths) > 1:
+        add_source_files_submenu(menu, paths, parent)
+    else:
+        add_source_file_menu(menu, spec.get("path"), parent,
+                             title="Grid file" if _is_matrix(viewer, spec) else "Source file")
+
+
+def spectrum_source_paths(spec):
+    """Every file holding this spectrum: its own file, the other channel
+    files of an SXM Matrix point, and the Matrix files that copy a .dat
+    spectrum (``matrix_copy_paths``, see loader._consolidate_matrix_points)."""
+    if not isinstance(spec, dict):
+        return []
+    paths = [spec.get("path")]
+    paths.extend(spec.get("channel_paths") or [])
+    paths.extend(spec.get("matrix_copy_paths") or [])
+    return [p for p in paths if p]
 
 
 def add_spectra_section(viewer, menu, specs, *, parent=None, first=False,
@@ -519,7 +538,7 @@ def build_spectro_thumb_context_menu(viewer, label_widget):
 
     # ---- Organise
     section(menu, "Organise")
-    add_source_file_menu(menu, spec.get("path"), viewer)
+    add_source_files_submenu(menu, spectrum_source_paths(spec), viewer)
     return menu
 
 
