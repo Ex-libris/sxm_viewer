@@ -510,6 +510,32 @@ dialog to open:
   spectrum should use the same helper rather than their own actions.
   Import `spectro_menu` locally from `gui/dialogs` and `gui/spectroscopy`:
   it imports `spectroscopy.popups`, which imports the dialogs.
+  List a spectrum's files with `spectrum_source_paths(spec)`, not
+  `spec["path"]`: an SXM Matrix point or a `.dat` it was folded into has
+  several (next item).
+- **SXM point Matrix files** (`<image><Channel>_Matrix.dat`, one per
+  channel, written when an image is saved, holding the point spectra taken
+  since the previous image) are copies of the `.dat` spectra, not grids.
+  `data/spectroscopy.py` reads a point set that is not a rectangular grid
+  (`_matrix_coords_form_grid`, the grid reader's own test) as one
+  multi-channel spectrum per point from all channel files of the image
+  (`_parse_matrix_point_files`: the first file by name returns the points,
+  the others return `[]`; fields `matrix_point_list`, `matrix_points_key`,
+  `matrix_point_index`, `channel_paths`). `loader._consolidate_matrix_points`
+  (end of `_scan_spectros`, and after an appended load) folds a point into
+  the `.dat` at its position whose `trace_fingerprint` matches
+  (`consolidate_matrix_copies`; repeats at one position differ in data) and
+  records the Matrix files on that `.dat` as `matrix_copy_paths` (never
+  saved in the manifest: rebuilt each scan, preserved by hydration).
+  Fingerprints are computed at parse time for spectra positioned by the
+  Anfatec `x/y-Pos` header, or from the file on demand for older caches.
+  Rectangular grids are unchanged (Grid Map Explorer). Manifest version 6
+  and `_SPECTRO_MATRIX_PARSER_VERSION` invalidate the old one-channel form.
+- **`matrix_index` marks a grid point everywhere** (the preview routes any
+  spec with it into a grid footprint). The scan clears it on singles
+  (`_reset_spec_classification`) and `_merge_payload_into_spec` keeps that
+  on hydration; `parse_spectroscopy_file` no longer guesses one from the
+  file name for a one-spectrum file.
 - **"Compare All Spectra on This Image (N)…"** —
   `SpectroCompareController.open_all_specs_popup(file_key)` gathers every
   non-matrix point spectrum assigned to one image (`all_specs_for_image`;

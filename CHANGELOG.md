@@ -4,6 +4,23 @@ Notable changes to SXM Viewer. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+- **SXM Matrix point files are one spectrum per point**: the
+  `<image><Channel>_Matrix.dat` files SXM writes when an image is saved hold
+  the point spectra taken since the previous image, one file per channel.
+  They were drawn as one marker per channel file next to the `.dat` they
+  copy (a cluster of five markers for one spectrum), and files with several
+  points that do not form a grid were skipped. Now a point that copies a
+  `.dat` spectrum is folded into it: one marker, and the Matrix files are
+  listed under that spectrum's Source files. A point without a `.dat` is
+  shown as one spectrum with all its channels. Rectangular grids still open
+  in the Grid Map Explorer. Folders open once with a fresh spectroscopy
+  cache after the update.
+- **Fix: opened spectra drawn as "1 pts" grid boxes in the preview**: once
+  a single spectrum such as `..._0007.dat` had been opened, the preview drew
+  it as a shaded one-point grid footprint labelled "1 pts" instead of a
+  marker, because the number in its file name was taken for a grid index.
+  Grid footprints are also padded relative to the image now, not to the
+  coordinate value (large shaded squares on images far from the origin).
 - **Spectra: right-click wherever they are drawn**: a right-click on a
   spectroscopy marker in the preview, a pop-out or an image thumbnail now
   puts that spectrum first in the menu - Open, Show metadata in Details and

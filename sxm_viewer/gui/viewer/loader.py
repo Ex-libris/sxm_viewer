@@ -27,6 +27,8 @@ from ...data.spectroscopy import (
     parse_spectroscopy_file,
     SpectroscopyParseError,
     _matrix_base_name,
+    consolidate_matrix_copies,
+    trace_fingerprint,
 )
 from ...data.matrix import MatrixDataset, parse_matrix_filename, matrix_dataset_key
 from ...providers import (
@@ -39,7 +41,10 @@ from ...providers import (
 )
 
 
-_SPECTRO_MANIFEST_VERSION = 5
+# 6: SXM point Matrix files read as one multi-channel spectrum per point
+# (data/spectroscopy.py "SXM point Matrix files"); older manifests hold them
+# as one-channel spectra per file.
+_SPECTRO_MANIFEST_VERSION = 6
 _SPECTRO_CACHE_MTIME_TOLERANCE = 2.0
 _SPECTRO_MANIFEST_FILE = "manifest_v2.json"
 # Bumped once, alongside the _scan_spectros per-file-loop fix that stopped
@@ -51,6 +56,9 @@ _SPECTRO_MANIFEST_FILE = "manifest_v2.json"
 # indistinguishable after the fact - gets re-verified against the file once
 # instead of being trusted forever.
 _SPECTRO_DISK_CACHE_VERSION = 2
+# Payloads of *_Matrix.dat files cached by an older parser are re-parsed
+# (see _SPECTRO_MANIFEST_VERSION 6).
+_SPECTRO_MATRIX_PARSER_VERSION = 2
 _SPECTRO_METADATA_KEYS = {
     "path",
     "time",
@@ -107,6 +115,11 @@ _SPECTRO_METADATA_KEYS = {
     "z_level_nm",
     "z_level_label",
     "z_level_unit",
+    "trace_fingerprint",
+    "matrix_point_list",
+    "matrix_points_key",
+    "matrix_point_index",
+    "channel_paths",
 }
 
 
@@ -569,6 +582,9 @@ def _spec_identity_token(spec):
     matrix_index = spec.get("matrix_index")
     if matrix_index is not None:
         return f"{base}#idx:{matrix_index}"
+    point_index = spec.get("matrix_point_index")
+    if point_index is not None:
+        return f"{base}#pt:{point_index}"
     x_val = spec.get("x")
     y_val = spec.get("y")
     if x_val is not None or y_val is not None:
@@ -597,6 +613,11 @@ def _merge_payload_into_spec(target, payload):
     # (so a spec that was truly never assigned stays that way, and
     # _map_spec_to_pixels's "off-frame status unknown -> use the fallback"
     # branch still applies to it, not just to unhydrated/never-scanned specs).
+    # A spectrum the folder scan classified as a single (no matrix_index)
+    # stays one: payloads parsed or cached before the parser stopped
+    # guessing an index from the file name ("..._0007.dat" -> 7) would
+    # otherwise turn it into a one-point grid on the preview once opened.
+    scanned_single = target.get("matrix_index") is None and not target.get("matrix_dataset")
     had_off_frame_direction = "off_frame_direction" in target
     had_off_frame_distance = "off_frame_distance_nm" in target
     off_frame_direction_val = target.get("off_frame_direction")
@@ -646,9 +667,13 @@ def _merge_payload_into_spec(target, payload):
         "xy_stack_count": target.get("xy_stack_count"),
         "xy_stack_key": target.get("xy_stack_key"),
         "xy_stack_z_level_nm": target.get("xy_stack_z_level_nm"),
+        # Set by consolidate_matrix_copies across files, not by the parser.
+        "matrix_copy_paths": target.get("matrix_copy_paths"),
     }
     target.clear()
     target.update(payload)
+    if scanned_single and not payload.get("matrix_dataset") and payload.get("source") != "nanonis_3ds":
+        target["matrix_index"] = None
     for key, value in preserved.items():
         if value not in (None, "", []):
             target[key] = value
@@ -1137,6 +1162,9 @@ def load_spectroscopy_files(viewer, files, folder_hint: Path | None = None, *, a
         merged_specs = prev_specs + list(new_specs or [])
     else:
         merged_specs = list(new_specs or [])
+    if append:
+        # A .dat and its SXM Matrix copy may arrive in different loads.
+        _consolidate_matrix_points(merged_specs)
     # Rebuild the session cache from the merged spectroscopy set.
     viewer.spectros = merged_specs
     merged_matrix = dict(prev_matrix)
@@ -1277,6 +1305,9 @@ def _load_spectro_disk_payload(cache_dir: Path | None, base_folder: Path | None,
                 cache_meta = json.load(handle)
             if not _manifest_entry_valid(cache_meta, mtime=mtime, fsize=fsize):
                 continue
+            if ("matrix" in filepath.name.lower()
+                    and cache_meta.get("matrix_parser_version") != _SPECTRO_MATRIX_PARSER_VERSION):
+                continue
             cache_data = np.load(data_file, allow_pickle=True)
             specs = _restore_spectro_payload_specs(cache_data)
             return specs, {
@@ -1310,6 +1341,7 @@ def _store_spectro_disk_payload(cache_dir: Path | None, base_folder: Path | None
             # got corrupted" (re-parse to heal).
             "payload_usable": bool(_payload_specs_usable(specs)),
             "cache_format_version": _SPECTRO_DISK_CACHE_VERSION,
+            "matrix_parser_version": _SPECTRO_MATRIX_PARSER_VERSION,
             "relative_path": _spectro_relative_key(base_folder, filepath),
         }
         with open(meta_file, "w", encoding="utf-8") as handle:
@@ -1424,6 +1456,7 @@ def _parse_spectro_file_payload(filepath: Path, mtime: float):
             spec_list = None
     if not spec_list:
         return spec_list, parse_error
+    anfatec_pos = False
     if ext == ".dat" and any(s.get("x") is None or s.get("y") is None for s in spec_list):
         try:
             with open(filepath, "r", encoding="latin-1") as handle:
@@ -1444,6 +1477,7 @@ def _parse_spectro_file_payload(filepath: Path, mtime: float):
                                 spec["x"] = x_nm
                             if spec.get("y") is None:
                                 spec["y"] = y_nm
+                        anfatec_pos = True
                     except ValueError:
                         pass
                     break
@@ -1482,7 +1516,36 @@ def _parse_spectro_file_payload(filepath: Path, mtime: float):
         if trace_length is not None:
             spec["trace_length"] = int(trace_length)
         spec["_payload_hydrated"] = True
+        if anfatec_pos or spec.get("matrix_point_list"):
+            # Kept in the metadata so SXM Matrix copies of this spectrum are
+            # recognised without loading its data (_consolidate_matrix_points).
+            spec["trace_fingerprint"] = trace_fingerprint(spec)
     return spec_list, parse_error
+
+
+def _fingerprint_from_file(spec):
+    """Fingerprint of ``spec`` parsed from its file: for spectra cached before
+    fingerprints were stored. Only asked for a spectrum at the position of an
+    SXM Matrix point, so a few files per folder at most."""
+    try:
+        path = Path(spec.get("path"))
+        parsed, _err = _parse_spectro_file_payload(path, path.stat().st_mtime)
+    except Exception:
+        return None
+    if not parsed:
+        return None
+    token = _spec_identity_token(spec)
+    match = next((entry for entry in parsed if _spec_identity_token(entry) == token), parsed[0])
+    return match.get("trace_fingerprint") or trace_fingerprint(match)
+
+
+def _consolidate_matrix_points(specs):
+    """One spectrum per SXM Matrix point: points copying a ``.dat`` spectrum
+    are folded into it (see data/spectroscopy.py consolidate_matrix_copies).
+    Edits ``specs`` in place; returns the number of points folded."""
+    before = len(specs)
+    specs[:] = consolidate_matrix_copies(specs, fingerprint=_fingerprint_from_file)
+    return before - len(specs)
 
 
 def _reconcile_spectro_path(viewer, filepath):
@@ -1956,7 +2019,9 @@ def _scan_spectros(
             for s in spec_list
         )
         is_named_matrix = "matrix" in path_obj.name.lower()
-        if force_single_mode:
+        if any(s.get("matrix_point_list") for s in spec_list):
+            is_matrix = False
+        elif force_single_mode:
             is_matrix = False
         elif single_point_matrix:
             is_matrix = False
@@ -2317,6 +2382,7 @@ def _scan_spectros(
                 viewer._spectro_manifest_pending_save = True
             else:
                 _save_spectro_manifest(disk_cache_dir, manifest_entries)
+        stats['matrix_points_folded'] = _consolidate_matrix_points(specs)
         specs.sort(key=lambda s: s.get('time') or datetime.min)
         stats['total_specs'] = len(specs)
         log_status("Spectroscopy scan summary:")
@@ -2565,6 +2631,7 @@ def _scan_spectros(
         log_status("  - spectroscopy finalize ordering...")
     except Exception:
         pass
+    stats['matrix_points_folded'] = _consolidate_matrix_points(specs)
     specs.sort(key=lambda s: s.get('time') or datetime.min)
     stats['total_specs'] = len(specs)
     # logging summary

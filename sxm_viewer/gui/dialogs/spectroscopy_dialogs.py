@@ -2848,7 +2848,8 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         from ..viewer import spectro_menu
         spectro_menu.add_source_files_submenu(
             menu,
-            [self.spec.get("path")] + [e.get("spec_path") for e in (self._curve_entries or [])],
+            spectro_menu.spectrum_source_paths(self.spec)
+            + [e.get("spec_path") for e in (self._curve_entries or [])],
             self)
         add_font_menu_action(
             menu,
@@ -10038,10 +10039,11 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         set_bg_act.setEnabled(not is_bg)
         clear_bg_act = menu.addAction("Clear background")
         clear_bg_act.setEnabled(bool(self._background_spec_id))
-        source_path = spec.get("path") if isinstance(spec, dict) else None
-        if source_path:
+        from ..viewer import spectro_menu
+        source_paths = spectro_menu.spectrum_source_paths(spec)
+        if source_paths:
             menu.addSeparator()
-            add_source_file_menu(menu, source_path, self)
+            spectro_menu.add_source_files_submenu(menu, source_paths, self)
         chosen = menu.exec_(self.spec_list.mapToGlobal(pos))
         if chosen == act:
             self._show_popup_for_spec(spec)
@@ -11008,7 +11010,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         reset_act = style_menu.addAction("Reset style")
         menu.addSeparator()
         spectro_menu.add_source_files_submenu(
-            menu, [s.get("path") for s in self.specs if isinstance(s, dict)], self)
+            menu, [p for s in self.specs for p in spectro_menu.spectrum_source_paths(s)], self)
         action = menu.exec_(self.canvas.mapToGlobal(pos))
         if action in preset_actions:
             self._apply_figure_preset(preset_actions[action])
