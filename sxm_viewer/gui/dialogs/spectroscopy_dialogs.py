@@ -361,11 +361,185 @@ def _inset_spec_key(spec):
     if not isinstance(spec, dict):
         return None
     try:
-        base = str(spec.get("path", ""))
-        idx = spec.get("matrix_index")
-        return f"{base}#m{idx}" if idx is not None else base
+        return spec_identity(spec)
     except Exception:
         return None
+
+
+def spec_identity(spec):
+    """Stable string identity of one spectrum: its file, plus the grid index
+    (``matrix_index``) or the SXM Matrix point index (``matrix_point_index``)
+    when one file holds several spectra. Path alone made every point of a
+    Matrix point file one and the same spectrum."""
+    base = str(Path(spec.get("path", "")))
+    idx = spec.get("matrix_index")
+    if idx is not None:
+        return f"{base}#m{idx}"
+    point = spec.get("matrix_point_index")
+    if point is not None and spec.get("matrix_point_list"):
+        return f"{base}#p{point}"
+    return base
+
+
+def _spec_short_name(spec):
+    """File name, plus the grid / SXM Matrix point index when the file holds
+    several spectra (so dropped points can be told apart in a trace list)."""
+    name = Path(spec.get("path", "")).name
+    idx = spec.get("matrix_index")
+    if idx is not None:
+        return f"{name} [m{idx}]"
+    point = spec.get("matrix_point_index")
+    if point is not None and spec.get("matrix_point_list"):
+        return f"{name} [p{int(point) + 1}]"
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Drag and drop of spectra between the Spectrum and Compare Spectra windows.
+# The drag carries a token; the spec dicts themselves stay in this process,
+# so the receiving window gets the real spec (position, image, grid/point
+# index, hydrated payload) instead of a copy of one plotted curve.
+SPECTRA_MIME = "application/x-sxm-spectra"
+_SPECTRA_DRAG_STORE = OrderedDict()
+
+
+def make_spectra_mime(items, mime=None):
+    """Put ``items`` (dicts ``{"spec", "color", "channel"}``) on ``mime``."""
+    import uuid
+
+    items = [dict(it) for it in (items or []) if isinstance(it, dict) and isinstance(it.get("spec"), dict)]
+    if mime is None:
+        mime = QtCore.QMimeData()
+    if not items:
+        return mime
+    token = uuid.uuid4().hex
+    _SPECTRA_DRAG_STORE[token] = items
+    while len(_SPECTRA_DRAG_STORE) > 8:
+        _SPECTRA_DRAG_STORE.popitem(last=False)
+    mime.setData(SPECTRA_MIME, token.encode("ascii"))
+    try:
+        mime.setText("\n".join(str(it["spec"].get("path", "")) for it in items))
+    except Exception:
+        pass
+    return mime
+
+
+def spectra_from_mime(mime):
+    """The items a ``make_spectra_mime`` drag carries, or ``[]``."""
+    try:
+        if mime is None or not mime.hasFormat(SPECTRA_MIME):
+            return []
+        token = bytes(mime.data(SPECTRA_MIME)).decode("ascii", "ignore")
+    except Exception:
+        return []
+    return list(_SPECTRA_DRAG_STORE.get(token) or [])
+
+
+def _event_from_inside(widget, event):
+    """True when a drag event started inside ``widget`` (dropping a window's
+    own curves back onto it must do nothing)."""
+    try:
+        src = event.source()
+    except Exception:
+        return False
+    while src is not None:
+        if src is widget:
+            return True
+        try:
+            src = src.parent()
+        except Exception:
+            return False
+    return False
+
+
+class _SpectraDragStarter(QtCore.QObject):
+    """Makes an item view a drag source of spectra: Qt's own drag handling
+    decides when a drag starts (so pressing one row of a multi-selection
+    keeps the selection), and the drag carries whatever ``provider()``
+    returns (a list of ``{"spec", "color", "channel"}``)."""
+
+    def __init__(self, view, provider, source):
+        super().__init__(view)
+        self._view = view
+        self._provider = provider
+        self._source = source
+        view.setDragEnabled(True)
+        view.setDragDropMode(QtWidgets.QAbstractItemView.DragOnly)
+        view.setDefaultDropAction(QtCore.Qt.CopyAction)
+        # PyQt dispatches a virtual to an instance attribute, so this
+        # replaces the view's own (item-model) drag with the spectra drag.
+        view.startDrag = lambda _actions: self._start()
+
+    def _start(self):
+        try:
+            items = self._provider() or []
+        except Exception:
+            items = []
+        if not items:
+            return
+        drag = QtGui.QDrag(self._source)
+        drag.setMimeData(make_spectra_mime(items))
+        drag.setPixmap(_spectra_drag_pixmap(items))
+        drag.setHotSpot(QtCore.QPoint(8, 8))
+        drag.exec_(QtCore.Qt.CopyAction)
+
+
+def _spectra_drag_pixmap(items):
+    """A small stack of the dragged curves' colours (+ count)."""
+    n = len(items)
+    shown = items[:4]
+    pix = QtGui.QPixmap(16 + 6 * (len(shown) - 1) + (22 if n > 1 else 0), 16 + 6 * (len(shown) - 1))
+    pix.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pix)
+    try:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        for i, it in enumerate(shown):
+            try:
+                col = QtGui.QColor(mcolors.to_hex(it.get("color") or "#1f77b4"))
+            except Exception:
+                col = QtGui.QColor("#1f77b4")
+            painter.setPen(QtGui.QPen(QtGui.QColor("#202020"), 1))
+            painter.setBrush(col)
+            painter.drawEllipse(QtCore.QRectF(1 + 6 * i, 1 + 6 * i, 13, 13))
+        if n > 1:
+            painter.setPen(QtGui.QColor("#202020"))
+            font = painter.font()
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(QtCore.QRectF(pix.width() - 22, 0, 22, pix.height()),
+                             QtCore.Qt.AlignCenter, str(n))
+    finally:
+        painter.end()
+    return pix
+
+
+def _spec_inside_image(viewer, spec, file_key, margin=0.0):
+    """True when ``spec``'s absolute position lies inside ``file_key``'s
+    (rotated) footprint - so a spectrum assigned to another image can still be
+    marked on this one. Same rotate-then-normalise rule as
+    ``_map_spec_to_pixels``."""
+    try:
+        from ...geometry import spec_mapping
+
+        header, _ = viewer.headers.get(file_key, (None, None))
+        if header is None:
+            return False
+        x = float(spec.get("x"))
+        y = float(spec.get("y"))
+        x0, x1, y1, y0 = (float(v) for v in spec_mapping.header_extent(header))
+        xspan, yspan = x1 - x0, y1 - y0
+        if xspan <= 0 or yspan <= 0:
+            return False
+        dx = x - 0.5 * (x0 + x1)
+        dy = y - 0.5 * (y0 + y1)
+        theta = math.radians(float(spec_mapping.header_frame_angle(header) or 0.0))
+        u = dx * math.cos(theta) - dy * math.sin(theta)
+        v = dx * math.sin(theta) + dy * math.cos(theta)
+        fx = u / xspan + 0.5
+        fy = 0.5 - v / yspan
+        return -margin <= fx <= 1.0 + margin and -margin <= fy <= 1.0 + margin
+    except Exception:
+        return False
 
 
 def _inset_order_map(host, markers):
@@ -1571,12 +1745,18 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         info_layout.addLayout(traces_header)
 
         self.curve_list = QtWidgets.QListWidget()
-        self.curve_list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        # Extended selection: several traces can be dragged together into a
+        # Compare Spectra window (or another Spectrum window). The current
+        # row still drives the per-trace controls.
+        self.curve_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.curve_list.setAlternatingRowColors(True)
         self.curve_list.setUniformItemSizes(True)
         self.curve_list.currentRowChanged.connect(self._on_curve_selection_changed)
         self.curve_list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.curve_list.customContextMenuRequested.connect(self._on_curve_list_context_menu)
+        self.curve_list.setToolTip("Drag traces into a Compare Spectra or another Spectrum window")
+        self._curve_drag_starter = _SpectraDragStarter(
+            self.curve_list, self._selected_curve_drag_items, self)
         info_layout.addWidget(self.curve_list, 1)
 
         button_row = QtWidgets.QHBoxLayout()
@@ -2658,7 +2838,9 @@ class SpectroscopyPopup(QtWidgets.QDialog):
             cur_xlim = self.ax.get_xlim()
             cur_ylim = self.ax.get_ylim()
             tol = 1e-9
-            return (
+            # bool(): the limits can be numpy floats, and Qt setters
+            # (setEnabled) reject numpy.bool.
+            return bool(
                 abs(cur_xlim[0] - self._home_xlim[0]) > tol
                 or abs(cur_xlim[1] - self._home_xlim[1]) > tol
                 or abs(cur_ylim[0] - self._home_ylim[0]) > tol
@@ -3690,21 +3872,33 @@ class SpectroscopyPopup(QtWidgets.QDialog):
                 markers.append({"color": "#ff3b6a", "coords": coords, "is_current": True,
                                 "spec": getattr(self, "spec", None)})
             return markers
+        viewer = getattr(self, "viewer", None)
         for idx, entry in enumerate(self._curve_entries):
-            if image_key and entry.get("image_key") and entry.get("image_key") != image_key:
-                continue
             color = entry.get("color", "#ff3b6a")
-            coords = entry.get("coords")
             spec = entry.get("spec")
-            if coords is None:
-                if spec is None:
-                    spec = self._resolve_spec_from_viewer(entry)
-                    if spec:
-                        entry["spec"] = spec
+            if spec is None:
+                spec = self._resolve_spec_from_viewer(entry)
                 if spec:
-                    coords = self._spec_thumbnail_coords(spec=spec, file_key=entry.get("image_key"), dims=image_dims, crop_info=crop_info)
-                    if coords:
-                        entry["coords"] = coords
+                    entry["spec"] = spec
+            # Traces are drawn on the inset of the first trace's image. A
+            # trace assigned to another image (dropped in from a Compare
+            # window, a grid, another Spectrum window) still gets its marker
+            # when its real position lies on this image; otherwise it has no
+            # place here.
+            foreign = bool(image_key and entry.get("image_key") and entry.get("image_key") != image_key)
+            if foreign and not (spec and viewer is not None and _spec_inside_image(viewer, spec, image_key, margin=0.01)):
+                continue
+            # Cached coords belong to the image they were computed for.
+            coords = entry.get("coords") if entry.get("coords_key") == (image_key, image_dims) else None
+            if coords is None and spec:
+                coords = self._spec_thumbnail_coords(
+                    spec=spec, file_key=image_key or entry.get("image_key"),
+                    dims=image_dims, crop_info=crop_info)
+                if coords:
+                    entry["coords"] = coords
+                    entry["coords_key"] = (image_key, image_dims)
+            elif coords is None and not spec and not foreign:
+                coords = entry.get("coords")
             if coords is not None:
                 markers.append({"color": color, "coords": coords,
                                 "is_current": idx == self._selected_curve_index,
@@ -3797,13 +3991,28 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         return super().eventFilter(source, event)
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat("application/x-sxm-spectroscopy"):
+        mime = event.mimeData()
+        if _event_from_inside(self, event):
+            event.ignore()
+        elif mime.hasFormat(SPECTRA_MIME) or mime.hasFormat("application/x-sxm-spectroscopy"):
             event.acceptProposedAction()
         else:
             event.ignore()
 
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
     def dropEvent(self, event):
-        data = event.mimeData().data("application/x-sxm-spectroscopy")
+        mime = event.mimeData()
+        if _event_from_inside(self, event):
+            event.ignore()
+            return
+        items = spectra_from_mime(mime)
+        if items:
+            self.add_spectra_items(items)
+            event.acceptProposedAction()
+            return
+        data = mime.data("application/x-sxm-spectroscopy")
         try:
             payload = json.loads(bytes(data).decode("utf-8"))
         except Exception:
@@ -3811,6 +4020,51 @@ class SpectroscopyPopup(QtWidgets.QDialog):
             return
         self._add_entry_from_drop(payload)
         event.acceptProposedAction()
+
+    def add_spectra_items(self, items):
+        """Add dropped spectra (``{"spec", "color", "channel"}``) as traces,
+        keeping each one's colour from where it came from, so the trace and
+        its marker in the position inset match the source window."""
+        added = 0
+        for it in items or []:
+            spec = it.get("spec")
+            if not isinstance(spec, dict):
+                continue
+            channel = it.get("channel")
+            if channel and channel not in (spec.get("channels") or {}) and spec.get("channels"):
+                channel = None
+            try:
+                if self.add_external_spectrum(spec, channel=channel, color=it.get("color")):
+                    added += 1
+            except Exception:
+                continue
+        if added:
+            try:
+                self._update_position_inset()
+                self.canvas.draw_idle()
+            except Exception:
+                pass
+        return added
+
+    def _entry_drag_item(self, entry):
+        spec = entry.get("spec") if entry else None
+        if not isinstance(spec, dict):
+            spec = self._resolve_spec_from_viewer(entry) if entry else None
+        if not isinstance(spec, dict):
+            return None
+        return {"spec": spec, "color": entry.get("color"), "channel": entry.get("channel")}
+
+    def _selected_curve_drag_items(self):
+        rows = sorted({idx.row() for idx in self.curve_list.selectedIndexes()})
+        if not rows:
+            rows = [self._selected_curve_index]
+        items = []
+        for row in rows:
+            if 0 <= row < len(self._curve_entries):
+                it = self._entry_drag_item(self._curve_entries[row])
+                if it is not None:
+                    items.append(it)
+        return items
 
     def _add_entry_from_drop(self, payload):
         raw_axis_vals = payload.get("axis_vals")
@@ -3827,15 +4081,23 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         # specs all share one spec_path (the .3ds file) with per-pixel
         # matrix_index, so spec_path+channel alone would treat every point
         # in the same grid as "already present" after the first one.
+        # SXM Matrix point spectra also share one file; the full identity
+        # (spec_identity) tells them apart when both sides carry the spec.
+        new_spec = payload.get("spec")
+        new_ident = spec_identity(new_spec) if isinstance(new_spec, dict) else None
         for entry in self._curve_entries:
-            if (
-                spec_path
-                and spec_path == entry.get("spec_path")
-                and (channel or "") == (entry.get("channel") or "")
-                and matrix_index == entry.get("matrix_index")
-            ):
+            old_spec = entry.get("spec")
+            if new_ident is not None and isinstance(old_spec, dict):
+                same = new_ident == spec_identity(old_spec)
+            else:
+                same = (
+                    bool(spec_path)
+                    and spec_path == entry.get("spec_path")
+                    and matrix_index == entry.get("matrix_index")
+                )
+            if same and (channel or "") == (entry.get("channel") or ""):
                 QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), "Curve already present", self)
-                return
+                return False
         entry = {
             "label": label,
             "axis_vals": axis_vals,
@@ -3858,6 +4120,7 @@ class SpectroscopyPopup(QtWidgets.QDialog):
         self._selected_curve_index = len(self._curve_entries) - 1
         self._update_curve_list()
         self._plot_selected_channel()
+        return True
 
     def add_external_spectrum(self, spec, channel=None, axis_key=None, color=None):
         """Append another spectroscopy entry into this popup."""
@@ -3900,7 +4163,7 @@ class SpectroscopyPopup(QtWidgets.QDialog):
             axis_vals = axis_vals[:n]
             data = data[:n]
         payload = {
-            "label": f"{Path(spec.get('path', '')).name} ({channel_name})",
+            "label": f"{_spec_short_name(spec)} ({channel_name})",
             "axis_vals": axis_vals,
             "values": data,
             "color": str(color) if color else self.SCIENCE_PALETTE[len(self._curve_entries) % len(self.SCIENCE_PALETTE)],
@@ -3914,7 +4177,8 @@ class SpectroscopyPopup(QtWidgets.QDialog):
             "nm_coords": (spec.get("x"), spec.get("y")),
             "spec": spec,
         }
-        self._add_entry_from_drop(payload)
+        if not self._add_entry_from_drop(payload):
+            return False
         # Adding this spec can change the group's Z_rel common origin (e.g.
         # if its own sweep started deeper than every curve already shown) -
         # recompute every entry's axis data against the now-updated group
@@ -3943,7 +4207,13 @@ class SpectroscopyPopup(QtWidgets.QDialog):
             "coords": entry.get("coords"),
             "nm_coords": entry.get("nm_coords"),
         }
-        mime.setData("application/x-sxm-spectroscopy", json.dumps(payload).encode("utf-8"))
+        try:
+            mime.setData("application/x-sxm-spectroscopy", json.dumps(payload, default=str).encode("utf-8"))
+        except Exception:
+            pass
+        drag_item = self._entry_drag_item(entry)
+        if drag_item is not None:
+            make_spectra_mime([drag_item], mime)
         drag.setMimeData(mime)
         pixmap = QtGui.QPixmap(32, 32)
         pixmap.fill(QtGui.QColor(entry.get("color", "#000000")))
@@ -7069,14 +7339,146 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self._update_plot()
 
     def _display_name(self, spec):
-        name = Path(spec.get('path', '')).name
-        idx = spec.get('matrix_index')
-        return f"{name} [m{idx}]" if idx is not None else name
+        return _spec_short_name(spec)
 
     def _spec_id(self, spec):
-        base = str(Path(spec.get('path', '')))
-        idx = spec.get('matrix_index')
-        return f"{base}#m{idx}" if idx is not None else base
+        return spec_identity(spec)
+
+    # -- drag and drop with Spectrum / other Compare windows ---------------
+    def _spec_display_color(self, spec):
+        """The colour this spectrum is drawn in here (the plotted line's,
+        which honours colour-by modes), else its auto palette colour."""
+        sid = self._spec_id(spec)
+        line = (getattr(self, "_line_map", {}) or {}).get(sid)
+        if line is not None:
+            try:
+                return mcolors.to_hex(line.get_color())
+            except Exception:
+                pass
+        return self._auto_color_for_spec(sid)
+
+    def _selected_spec_drag_items(self):
+        channel = self.channel_combo.currentText() if hasattr(self, "channel_combo") else None
+        items = []
+        for item in self._selected_items():
+            spec = item.data(0, QtCore.Qt.UserRole)
+            if isinstance(spec, dict):
+                items.append({"spec": spec, "color": self._spec_display_color(spec), "channel": channel})
+        return items
+
+    def _plot_drag_items(self, spec):
+        """Drag payload for a drag started on ``spec``'s curve: the list
+        selection when that curve is part of it, else the curve alone."""
+        sid = self._spec_id(spec)
+        selected = self._selected_spec_drag_items()
+        if any(self._spec_id(it["spec"]) == sid for it in selected):
+            return selected
+        channel = self.channel_combo.currentText() if hasattr(self, "channel_combo") else None
+        return [{"spec": spec, "color": self._spec_display_color(spec), "channel": channel}]
+
+    def _plot_gesture_busy(self):
+        """True while a press on the plot already drives another drag
+        (inset move/resize, minima marker, point label)."""
+        return bool(
+            getattr(self, "_inset_dragging", False)
+            or getattr(self, "_inset_resizing", False)
+            or getattr(self, "_dragging_minima", None)
+            or getattr(self, "_point_label_drag", None)
+        )
+
+    def eventFilter(self, source, event):
+        if source is getattr(self, "canvas", None):
+            etype = event.type()
+            if etype == QtCore.QEvent.MouseButtonPress:
+                self._plot_drag_start = None
+                if event.button() == QtCore.Qt.LeftButton and not (
+                        event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier)):
+                    spec = self._curve_spec_at(event.pos())
+                    if isinstance(spec, dict):
+                        self._plot_drag_start = (event.pos(), spec)
+            elif etype == QtCore.QEvent.MouseMove and self._plot_drag_start is not None:
+                start, spec = self._plot_drag_start
+                if (event.pos() - start).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
+                    self._plot_drag_start = None
+                    if not self._plot_gesture_busy():
+                        items = self._plot_drag_items(spec)
+                        if items:
+                            drag = QtGui.QDrag(self)
+                            drag.setMimeData(make_spectra_mime(items))
+                            drag.setPixmap(_spectra_drag_pixmap(items))
+                            drag.setHotSpot(QtCore.QPoint(8, 8))
+                            drag.exec_(QtCore.Qt.CopyAction)
+                            return True
+            elif etype == QtCore.QEvent.MouseButtonRelease:
+                self._plot_drag_start = None
+        return super().eventFilter(source, event)
+
+    def dragEnterEvent(self, event):
+        if not _event_from_inside(self, event) and event.mimeData().hasFormat(SPECTRA_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if _event_from_inside(self, event):
+            event.ignore()
+            return
+        items = spectra_from_mime(event.mimeData())
+        if not items:
+            event.ignore()
+            return
+        self.add_spectra_items(items)
+        event.acceptProposedAction()
+
+    def add_spectra_items(self, items):
+        """Add dropped spectra (``{"spec", "color", ...}``) to the comparison.
+        A spectrum already here is not added twice; a new one keeps the
+        colour it had in its source window."""
+        known = {self._spec_id(s) for s in self.specs}
+        new_specs = []
+        for it in items or []:
+            spec = it.get("spec")
+            if not isinstance(spec, dict):
+                continue
+            sid = self._spec_id(spec)
+            if sid in known:
+                continue
+            known.add(sid)
+            new_specs.append(spec)
+            color = it.get("color")
+            if color and sid not in self._auto_color_by_id:
+                try:
+                    self._auto_color_by_id[sid] = mcolors.to_hex(color)
+                except Exception:
+                    pass
+        if not new_specs:
+            QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), "Already in this comparison", self)
+            return 0
+        if self.viewer is not None and hasattr(self.viewer, "hydrate_spectro_entries"):
+            try:
+                self.viewer.hydrate_spectro_entries(new_specs)
+            except Exception:
+                pass
+        # set_specs re-checks every row; keep the user's unchecked ones off.
+        unchecked = set()
+        root = self.spec_list.invisibleRootItem()
+        for i in range(root.childCount()):
+            item = root.child(i)
+            if item.checkState(0) != QtCore.Qt.Checked:
+                unchecked.add(item.data(0, QtCore.Qt.UserRole + 1))
+        self.set_specs(list(self.specs) + new_specs)
+        if unchecked:
+            self.spec_list.blockSignals(True)
+            for sid in unchecked:
+                item = self._item_map.get(sid)
+                if item is not None:
+                    item.setCheckState(0, QtCore.Qt.Unchecked)
+            self.spec_list.blockSignals(False)
+            self._update_plot()
+        return len(new_specs)
 
     def _filter_signature(self):
         cfg = self._filter_cfg or {}
@@ -7733,6 +8135,12 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self.spec_list.customContextMenuRequested.connect(self._on_list_context_menu)
         self.spec_list.setAccessibleName("Spectra list")
         self.spec_list.setAccessibleDescription("List of available spectra. Check boxes to include in plot, select for additional operations")
+        self.spec_list.setToolTip(
+            "Drag selected spectra into a Spectrum or another Compare window; "
+            "drop spectra here to add them")
+        self._list_drag_starter = _SpectraDragStarter(
+            self.spec_list, self._selected_spec_drag_items, self)
+        self.setAcceptDrops(True)
         left_layout.addWidget(self.filter_edit)
         left_layout.addLayout(select_row)
         left_layout.addWidget(self.spec_list, 1)
@@ -7751,6 +8159,11 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         center_layout.addWidget(self.canvas, 1)
         self.canvas.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.canvas.customContextMenuRequested.connect(self._on_compare_canvas_menu)
+        # Dragging a curve out of the plot carries that spectrum (or the
+        # whole list selection when the curve is part of it), like the
+        # Spectrum window's plot drag.
+        self._plot_drag_start = None
+        self.canvas.installEventFilter(self)
         self.canvas.mpl_connect("button_press_event", self._on_compare_canvas_click)
         self.canvas.mpl_connect("motion_notify_event", self._on_compare_canvas_motion)
         self.canvas.mpl_connect("key_press_event", self._on_compare_canvas_keypress)
@@ -8368,6 +8781,8 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             # Type/Index
             midx = spec.get('matrix_index')
             type_str = f"Matrix [{midx}]" if midx is not None else "Single"
+            if midx is None and spec.get("matrix_point_list") and spec.get("matrix_point_index") is not None:
+                type_str = f"Matrix point {int(spec.get('matrix_point_index')) + 1}"
             stack_label = str(spec.get("xy_stack_display") or "").strip()
             if stack_label:
                 type_str = f"{type_str} {stack_label}"

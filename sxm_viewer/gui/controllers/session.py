@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import datetime as _dt
 import json
 import os
 import shutil
@@ -169,7 +170,9 @@ class SessionController:
             payload = self._collect_session_state(session_path)
             session_path.parent.mkdir(parents=True, exist_ok=True)
             with open(session_path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2)
+                # default=str: one unexpected value type in some view's
+                # metadata must not cost the user the whole session.
+                json.dump(payload, fh, indent=2, default=str)
             if set_current:
                 try:
                     viewer._current_session_path = str(session_path)
@@ -2353,6 +2356,10 @@ class SessionController:
             return [SessionController._jsonify(v) for v in sorted(obj)]
         if isinstance(obj, Path):
             return str(obj)
+        # Spectra carry ``time`` as a datetime (loader / Nanonis adapter);
+        # ISO text is what the spectro loader already parses back.
+        if isinstance(obj, (_dt.datetime, _dt.date, _dt.time)):
+            return obj.isoformat()
         try:
             if isinstance(obj, np.ndarray):
                 return obj.tolist()
