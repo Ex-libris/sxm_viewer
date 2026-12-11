@@ -487,6 +487,21 @@ dialog to open:
 - `SpectroSummaryDialog` (`gui/spectroscopy/summary_dialog.py`) — browsing
   list of spectroscopy entries with thumbnail preview, hands off to the
   dialogs above.
+- **Drag and drop between Spectrum and Compare windows** (either way, one
+  or several spectra): one MIME type, `SPECTRA_MIME`
+  (`application/x-sxm-spectra`), built by `make_spectra_mime` / read by
+  `spectra_from_mime` in `spectroscopy_dialogs.py`. It carries a token; the
+  spec dicts stay in-process (`_SPECTRA_DRAG_STORE`), so the target gets the
+  real spec (position, image, grid/point index) plus the source colour and
+  channel. Sources: the Spectrum curve list (extended selection) and plot,
+  the Compare file list (`_SpectraDragStarter` replaces the view's
+  `startDrag`) and plot (curve under the press, or the list selection
+  when that curve is in it; Compare `eventFilter`); targets: `add_spectra_items` on both dialogs. Spectrum
+  identity everywhere is `spec_identity` (path + `#m<grid idx>` or
+  `#p<Matrix point idx>`) - path alone merged all points of an SXM Matrix
+  point file. The Spectrum inset marks a trace from another image when its
+  position lies on the inset's image (`_spec_inside_image`); cached inset
+  coords are keyed by `(image_key, dims)`.
 - `gui/spectroscopy/controller.py` is **not** a UI controller — it's the
   spec-to-image assignment/grouping logic (`_assign_spectros_to_images`,
   `_build_spectro_sites`, `_annotate_xy_stacks`) that groups spectra into
