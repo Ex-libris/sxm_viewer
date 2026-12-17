@@ -96,12 +96,17 @@ Options (identical in both windows):
   any colormap, and set its colour (or *Auto outline* for the adaptive
   black/white halo).
 - **Marker labels** - annotate each marker with any of:
-    - **Initial Z** - the spectrum's starting tip height,
+    - **Initial Z (spectrum start)** - the absolute Z (piezo extension) at which
+      the spectrum started: the first sample of its Topo column for a
+      z-sweep, or the constant height of a bias spectrum (`Z0=`),
+    - **Image Z at the point** - the image's raw Z (topography, unfiltered,
+      median of the 3x3 pixels) under the spectrum's position (`Zimg=`),
+    - **ΔZ start − image** - how far from the imaged surface level the sweep
+      started (`ΔZ=`, pm below 1 nm). The sign follows the Topo channel,
     - **Time** - acquisition time,
     - **Acquisition order** - the spectra numbered by time (`#1`, `#2`, ...),
-    - **Image Z (constant-height)** - when the inset background is a
-      constant-height scan, its absolute Z is shown in the inset title, handy
-      for comparing the tip height against each spectrum's initial Z.
+    - **Image Z (median, caption)** - the image's median Z in the inset
+      title, marked (CH) for a constant-height scan.
 - **Inset colormap** - *Follow preview* (track the main Preview's colormap) or
   pick an in-situ override from the featured shortlist.
 
@@ -111,6 +116,7 @@ Interactions:
   highlights the matching row in the **File** list; in the single popup it
   selects the matching curve - just like clicking it in the list.
 - **Drag** the inset to reposition it over the plot.
+- Un-ticking **Position inset** hides it and ticking it again brings it back.
 - **Drag the corner grip** to resize it. The inset keeps the scan's true aspect
   (square or rectangular) and the grip sits right on the image corner.
 - Changing the **preview colormap** updates any open inset automatically (unless

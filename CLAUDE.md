@@ -581,8 +581,15 @@ it (do **not** re-implement per dialog):
   click hit-testing.
 - `populate_inset_settings_menu(host, menu)` — the shared options menu
   (show-other-points, marker symbol/size/fill/color, outline toggle+color,
-  **Marker labels** submenu {Initial Z=`z_level_nm`, Time, Acquisition order,
-  Image Z}, inset colormap). Reached from each dialog's **Inset** button and
+  **Marker labels** submenu {Initial Z, Image Z at the point, ΔZ start −
+  image, Time, Acquisition order, Image Z caption}, inset colormap).
+  Initial Z = `_spec_start_z_nm` (first sample of the absolute Topo/Z axis;
+  `z_level_nm` is set only when that column is constant, so it was None for
+  every z-sweep); image Z at a point = `_image_z_at_spec_nm` (raw topo 3x3
+  median at `_map_spec_to_pixels`, raw array cached by
+  `_inset_image_topo_nm`). On Anfatec data the `.dat` Topo column and the
+  image Topo channel are the same frame (checked on 2026-12-15/16 data:
+  spectra start 162.4-162.9 nm on an image at 162.8-163.9 nm). Reached from each dialog's **Inset** button and
   by **right-clicking the inset** (`inset_right_click_context_menu`). New
   options wire to module-level generic setters (`_set_inset_marker_outline`,
   `_toggle_inset_label_field`, ...) that mutate `host._inset_*` and call
@@ -599,11 +606,22 @@ it (do **not** re-implement per dialog):
   inset uniformly about its fixed top-left (aspect-locked corner drag);
   `_inset_drag_offset` anchors a move to the allocation bottom-left (not the
   now-tight bbox) so a rectangular inset doesn't jump at drag-start.
-- **Image-Z caption** uses `thumbnail_ui.effective_tag(viewer, key)` (there is
-  NO `viewer.effective_tag` method — a `getattr` for it silently always
-  fails) and `_inset_image_abs_z_nm` (unfiltered topo median, cached on
-  `viewer._inset_image_z_cache`), only when the background scan is tagged
-  constant-height.
+- **Image-Z caption** shows `_inset_image_abs_z_nm` (unfiltered topo
+  median without the exact-zero rows of a stopped scan, cached on
+  `viewer._inset_image_z_cache`) for any image, marked (CH) via
+  `thumbnail_ui.effective_tag(viewer, key)` (there is NO
+  `viewer.effective_tag` method — a `getattr` for it silently always fails).
+- **Compare dialog: toggling the inset** goes through
+  `_on_position_inset_toggled` (rebuild + `draw_idle`), never only a plot
+  request: `_update_plot_incremental` touches the inset only when the set
+  of plotted curves changes, which is why the checkbox once did nothing.
+- **Compare dialog x unit / zero**: data stay in the plot unit (nm, mV);
+  `_resolve_x_display_unit` picks the unit (Auto = `_auto_axis_display_unit`,
+  largest unit with max |x| >= 10) and `_apply_grid_and_ticks` installs
+  `_ScaledLocator` + `_scaled_tick_formatter` on the x axis, so fits,
+  cursors and annotations keep native coordinates. Every x shift goes
+  through `_x_offset_for_spec` ('Relative Z' global min, or per-spectrum
+  'Zero at image Z' = `_image_zero_offset`, NaN = hidden); exports skip it.
 - **Preview-cmap → inset sync**: `viewer_preview._notify_spectro_insets` is
   called from `main_window._set_thumbnail_entry_cmap` (the choke point for
   preview/thumb/gallery cmap changes) and from `on_preview_cmap_changed`'s

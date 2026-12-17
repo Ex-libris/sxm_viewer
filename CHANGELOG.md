@@ -4,6 +4,24 @@ Notable changes to SXM Viewer. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+- **Spectra on this image: Z units and the image's Z**:
+  - *Unit* selector next to *Axis* in the comparison window: **Auto** (the
+    default) shows a Z axis in pm, Å, nm or µm (a 1 nm sweep in Å, an
+    absolute Topo axis in nm) and a bias axis in µV, mV or V. The unit
+    stored in the file stays selectable, marked "(file)". Only ticks and
+    label change: fits, exports and readouts keep the file values.
+  - **Zero at image Z**: plots each Z sweep relative to the image's own Z
+    under that spectrum, so 0 is the imaged surface level. Works on the
+    Topo and the dz axis.
+  - Position inset marker labels **Image Z at the point** and **ΔZ start −
+    image** (how far from the imaged surface the sweep started); the
+    *Image Z* caption now shows the median Z of any image, not only
+    constant-height ones.
+  - Fix: the **Initial Z** marker label was empty for z-spectra; it now
+    shows the Z at which the sweep started.
+  - Fix: un-ticking **Position inset** did not hide the inset, and ticking
+    it again did not bring it back.
+
 - **SXM Matrix point files are one spectrum per point**: the
   `<image><Channel>_Matrix.dat` files SXM writes when an image is saved hold
   the point spectra taken since the previous image, one file per channel.

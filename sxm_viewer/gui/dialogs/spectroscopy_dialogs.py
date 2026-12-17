@@ -16,7 +16,7 @@ from matplotlib import cm as mcm
 from matplotlib import colormaps as mpl_colormaps
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from matplotlib.ticker import AutoMinorLocator, MultipleLocator, MaxNLocator
+from matplotlib.ticker import AutoMinorLocator, MultipleLocator, MaxNLocator, Locator, FuncFormatter, ScalarFormatter
 
 from ..._shared import (
     QtCore,
@@ -121,6 +121,85 @@ def _axis_unit_scale_for(base_unit, target_unit):
     if base_v_per_unit is not None and target_unit in _VOLTAGE_V_PER_UNIT:
         return base_v_per_unit / _VOLTAGE_V_PER_UNIT[target_unit]
     return 1.0
+
+
+# Auto display unit: the largest unit in which the biggest shown |x| is
+# still >= _AUTO_UNIT_MIN_COUNT (1 nm sweep -> 10 Å, 0.4 nm -> 400 pm,
+# absolute Topo 163 nm -> nm, a 1 V bias sweep -> 1000 mV).
+_LENGTH_UNIT_ORDER = ("µm", "nm", "Å", "pm")
+_VOLTAGE_UNIT_ORDER = ("V", "mV", "µV")
+_AUTO_UNIT_MIN_COUNT = 10.0
+
+
+def _auto_axis_display_unit(base_unit, max_abs):
+    """Most readable display unit for an axis whose values (in `base_unit`,
+    "nm" or a voltage unit) reach `max_abs`. Other units come back as-is."""
+    u = (base_unit or "").strip()
+    if u.lower() == "nm":
+        order = _LENGTH_UNIT_ORDER
+    elif u.lower() == "v" or u in _VOLTAGE_V_PER_UNIT:
+        order = _VOLTAGE_UNIT_ORDER
+    else:
+        return u
+    try:
+        max_abs = float(max_abs)
+    except Exception:
+        max_abs = float("nan")
+    if not np.isfinite(max_abs) or max_abs <= 0.0:
+        return "nm" if order is _LENGTH_UNIT_ORDER else ("V" if u.lower() == "v" else u)
+    for target in order:
+        if max_abs * _axis_unit_scale_for(u, target) >= _AUTO_UNIT_MIN_COUNT:
+            return target
+    return order[-1]
+
+
+class _ScaledLocator(Locator):
+    """Major-tick locator that picks nice ticks in a *display* unit while
+    the data stay in their native unit: ticks are chosen on values x factor
+    and mapped back. Lets the x axis read in pm/Å without rescaling the
+    plotted data (fits, cursors and annotations keep native coordinates)."""
+
+    def __init__(self, factor, base=None):
+        self.factor = float(factor) if factor else 1.0
+        self.base = base if base is not None else MaxNLocator(nbins="auto")
+
+    def set_axis(self, axis):
+        super().set_axis(axis)
+        try:
+            self.base.set_axis(axis)
+        except Exception:
+            pass
+
+    def __call__(self):
+        vmin, vmax = self.axis.get_view_interval()
+        return self.tick_values(vmin, vmax)
+
+    def tick_values(self, vmin, vmax):
+        f = self.factor
+        return np.asarray(self.base.tick_values(vmin * f, vmax * f), dtype=float) / f
+
+
+def _scaled_tick_formatter(factor):
+    def _fmt(value, _pos=None):
+        v = round(float(value) * factor, 9) + 0.0
+        return f"{v:.10g}".replace("-", "\u2212")
+    return FuncFormatter(_fmt)
+
+
+def _format_length_nm(value_nm, signed=False):
+    """Readable length: pm below 1 nm, nm above (signed adds an explicit +)."""
+    try:
+        v = float(value_nm)
+    except Exception:
+        return ""
+    if not np.isfinite(v):
+        return ""
+    sign = "+" if signed and v > 0 else ""
+    if abs(v) < 1.0:
+        txt = f"{sign}{v * 1000.0:.0f} pm"
+    else:
+        txt = f"{sign}{v:.3f} nm" if signed else f"{v:.3f} nm"
+    return txt.replace("-", "\u2212")
 
 
 def _near_resize_handle(bbox, x, y):
@@ -294,13 +373,16 @@ def _draw_inset_stack_badges(host, iax, raw_coords):
             continue
 
 
-_INSET_LABEL_FIELDS = ("z", "time", "order", "image_z")
+_INSET_LABEL_FIELDS = ("z", "z_image_here", "dz_image", "time", "order", "image_z")
 _INSET_LABEL_TITLES = {
-    "z": "Initial Z",
+    "z": "Initial Z (spectrum start)",
+    "z_image_here": "Image Z at the point",
+    "dz_image": "\u0394Z start \u2212 image",
     "time": "Time",
     "order": "Acquisition order",
-    "image_z": "Image Z (constant-height)",
+    "image_z": "Image Z (median, caption)",
 }
+_INSET_MARKER_LABEL_FIELDS = ("order", "z", "z_image_here", "dz_image", "time")
 
 
 def _inset_refresh(host):
@@ -565,9 +647,9 @@ def _inset_order_map(host, markers):
     return order
 
 
-def _inset_marker_label_text(spec, fields, order_map):
+def _inset_marker_label_text(spec, fields, order_map, viewer=None, image_key=None):
     """Compose the per-marker annotation for the enabled ``fields`` (a subset
-    of z/time/order). Returns '' when nothing applies to this spec."""
+    of _INSET_MARKER_LABEL_FIELDS). Returns '' when nothing applies."""
     if not spec or not fields:
         return ""
     lines = []
@@ -575,15 +657,16 @@ def _inset_marker_label_text(spec, fields, order_map):
         rank = order_map.get(_inset_spec_key(spec))
         if rank is not None:
             lines.append(f"#{rank}")
-    if "z" in fields:
-        z = spec.get("z_level_nm")
-        if z is None:
-            z = spec.get("xy_stack_z_level_nm")
-        try:
-            if z is not None:
-                lines.append(f"Z={float(z):.2f} nm")
-        except Exception:
-            pass
+    need_start = bool({"z", "dz_image"} & set(fields))
+    need_image = bool({"z_image_here", "dz_image"} & set(fields))
+    z0 = _spec_start_z_nm(spec)[0] if need_start else None
+    zimg = _image_z_at_spec_nm(viewer, spec, image_key) if need_image else None
+    if "z" in fields and z0 is not None:
+        lines.append(f"Z0={z0:.3f} nm".replace("-", "\u2212"))
+    if "z_image_here" in fields and zimg is not None:
+        lines.append(f"Zimg={zimg:.3f} nm".replace("-", "\u2212"))
+    if "dz_image" in fields and z0 is not None and zimg is not None:
+        lines.append(f"\u0394Z={_format_length_nm(z0 - zimg, signed=True)}")
     if "time" in fields:
         t = spec.get("time")
         if isinstance(t, datetime):
@@ -593,23 +676,64 @@ def _inset_marker_label_text(spec, fields, order_map):
     return "\n".join(lines)
 
 
-def _inset_image_abs_z_nm(viewer, file_key):
-    """(median_nm, spread_nm) of the inset image's raw Z/topography channel,
-    or None. This is the absolute tip height for a constant-height scan (the
-    dead-flat Z plane), useful to compare against each spectrum's initial Z.
-    Reads the *unfiltered* channel deliberately - background subtraction
-    would erase the very plane we want. Guarded and cached per file_key."""
+def _spec_start_z_nm(spec):
+    """(z_nm, label) of the absolute Z (piezo extension) at which a spectrum
+    started, or (None, ""). A z-sweep's Topo column moves, so the old
+    ``z_level_nm`` (set only when that column is constant) was None for every
+    z-spectrum: use the first sample of the absolute Topo/Z axis, then the
+    Nanonis Z_rel origin, then the constant-height level."""
+    if not spec:
+        return None, ""
+    for ax in spec.get("AxisChoices") or []:
+        key = str(ax.get("key") or "").strip().lower()
+        if key in ("topo", "z_abs", "zabs"):
+            try:
+                vals, unit = _normalize_topo_axis(np.asarray(ax.get("values", []), dtype=float), ax.get("unit") or "nm")
+            except Exception:
+                continue
+            if unit == "nm":
+                finite = vals[np.isfinite(vals)]
+                if finite.size:
+                    return float(finite[0]), str(ax.get("label") or "Topo")
+    topo = _topo_axis_from_spec(spec)
+    if topo is not None and topo.get("unit") == "nm":
+        vals = np.asarray(topo.get("values", []), dtype=float)
+        finite = vals[np.isfinite(vals)]
+        if finite.size:
+            return float(finite[0]), str(topo.get("label") or "Topo")
+    for ax in spec.get("AxisChoices") or []:
+        if str(ax.get("key") or "") == "z" and ax.get("origin_abs") is not None:
+            try:
+                return float(ax["origin_abs"]), "Z"
+            except Exception:
+                pass
+    for key in ("z_level_nm", "xy_stack_z_level_nm"):
+        value = spec.get(key)
+        try:
+            if value is not None and np.isfinite(float(value)):
+                return float(value), str(spec.get("z_level_label") or "Z")
+        except Exception:
+            continue
+    return None, ""
+
+
+def _inset_image_topo_nm(viewer, file_key):
+    """The image's raw (unfiltered) Z/topography channel in nm, in the
+    acquisition raster (row 0 = top), or None. Unfiltered on purpose:
+    background subtraction would change the very Z values compared with a
+    spectrum's start Z. Cached per file_key on the viewer (small LRU)."""
     if not viewer or not file_key:
         return None
-    cache = getattr(viewer, "_inset_image_z_cache", None)
+    cache = getattr(viewer, "_inset_topo_array_cache", None)
     if cache is None:
-        cache = {}
+        cache = OrderedDict()
         try:
-            viewer._inset_image_z_cache = cache
+            viewer._inset_topo_array_cache = cache
         except Exception:
             cache = None
     key = str(file_key)
     if cache is not None and key in cache:
+        cache.move_to_end(key)
         return cache[key]
     result = None
     try:
@@ -632,16 +756,84 @@ def _inset_image_abs_z_nm(viewer, file_key):
                 raw = viewer._get_channel_array(key, idx, header, fd)
                 unit, arr = normalize_unit_and_data(raw, fd.get("PhysUnit", ""))
                 if str(unit) == "nm":
-                    finite = np.asarray(arr, dtype=float)
-                    finite = finite[np.isfinite(finite)]
-                    if finite.size:
-                        lo, hi = np.percentile(finite, [2.0, 98.0])
-                        result = (float(np.median(finite)), float(hi - lo))
+                    result = np.asarray(arr, dtype=float)
     except Exception:
         result = None
     if cache is not None:
         cache[key] = result
+        while len(cache) > 8:
+            cache.popitem(last=False)
     return result
+
+
+def _inset_image_abs_z_nm(viewer, file_key):
+    """(median_nm, spread_nm) of the inset image's raw Z/topography channel,
+    or None. For a constant-height scan this is the tip height (the flat Z
+    plane); for constant current the mean surface height. Exact zeros (the
+    unscanned rows of a stopped scan) are left out. Cached per file_key."""
+    if not viewer or not file_key:
+        return None
+    cache = getattr(viewer, "_inset_image_z_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            viewer._inset_image_z_cache = cache
+        except Exception:
+            cache = None
+    key = str(file_key)
+    if cache is not None and key in cache:
+        return cache[key]
+    result = None
+    arr = _inset_image_topo_nm(viewer, key)
+    if arr is not None:
+        finite = arr[np.isfinite(arr)]
+        nonzero = finite[finite != 0.0]
+        if nonzero.size:
+            finite = nonzero
+        if finite.size:
+            lo, hi = np.percentile(finite, [2.0, 98.0])
+            result = (float(np.median(finite)), float(hi - lo))
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _image_z_at_spec_nm(viewer, spec, file_key):
+    """Raw image Z (nm) at the spectrum's position on image ``file_key``: the
+    median of the 3x3 pixels around it, or None when the point is off the
+    image, the image has no Z channel or that spot was never scanned. Same
+    frame as the spectrum's Topo column on Anfatec data, so start Z minus
+    this is how far from the imaged surface level the sweep began."""
+    if not viewer or not spec or not file_key:
+        return None
+    key = str(file_key)
+    if spec.get("off_frame_direction") and str(spec.get("image_key") or "") == key:
+        return None
+    arr = _inset_image_topo_nm(viewer, key)
+    if arr is None or arr.ndim != 2:
+        return None
+    try:
+        header, _fds = viewer.headers.get(key, (None, None))
+        if header is None:
+            return None
+        ypix, xpix = arr.shape
+        coords = viewer._map_spec_to_pixels(spec, header, xpix, ypix, file_key=key)
+    except Exception:
+        return None
+    if coords is None:
+        return None
+    try:
+        col = int(round(float(coords[0])))
+        row = int(round(float(coords[1])))
+    except Exception:
+        return None
+    if not (0 <= row < arr.shape[0] and 0 <= col < arr.shape[1]):
+        return None
+    win = arr[max(0, row - 1):row + 2, max(0, col - 1):col + 2]
+    win = win[np.isfinite(win) & (win != 0.0)]
+    if not win.size:
+        return None
+    return float(np.median(win))
 
 
 def _inset_image_is_constant_height(viewer, file_key):
@@ -779,12 +971,12 @@ def build_position_inset(host, image, markers, *, draw_badges=False, image_key=N
             pass
     label_fields = set(getattr(host, "_inset_label_fields", None) or ())
     title = "Position"
+    viewer = getattr(host, "viewer", None)
     if "image_z" in label_fields and image_key is not None:
-        viewer = getattr(host, "viewer", None)
-        if _inset_image_is_constant_height(viewer, image_key):
-            stats = _inset_image_abs_z_nm(viewer, image_key)
-            if stats is not None:
-                title = f"Position — image Z={stats[0]:.2f} nm"
+        stats = _inset_image_abs_z_nm(viewer, image_key)
+        if stats is not None:
+            mode = " (CH)" if _inset_image_is_constant_height(viewer, image_key) else ""
+            title = f"Position \u2014 image Z{mode} median {stats[0]:.3f} nm".replace("-", "\u2212")
     try:
         iax.set_title(title, fontsize=7.5 * float(getattr(host, "_font_scale", 1.0)))
     except Exception:
@@ -795,7 +987,7 @@ def build_position_inset(host, image, markers, *, draw_badges=False, image_key=N
     size = float(getattr(host, "_inset_marker_size", 50.0))
     outline = bool(getattr(host, "_inset_marker_outline", True))
     outline_color = getattr(host, "_inset_marker_outline_color", None)
-    marker_labels = {f for f in label_fields if f in ("z", "time", "order")}
+    marker_labels = {f for f in label_fields if f in _INSET_MARKER_LABEL_FIELDS}
     order_map = _inset_order_map(host, markers) if "order" in marker_labels else {}
     font_scale = float(getattr(host, "_font_scale", 1.0))
     raw_coords = []
@@ -813,7 +1005,8 @@ def build_position_inset(host, image, markers, *, draw_badges=False, image_key=N
         except Exception:
             continue
         if marker_labels and spec is not None:
-            text = _inset_marker_label_text(spec, marker_labels, order_map)
+            text = _inset_marker_label_text(spec, marker_labels, order_map,
+                                            viewer=viewer, image_key=image_key)
             if text:
                 try:
                     iax.annotate(
@@ -7169,6 +7362,15 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self._curve_data_cache = OrderedDict()
         self._background_spec_id = None
         self._relative_zero_enabled = False
+        # "Zero at image Z": x = sweep Z minus the image's Z under the point.
+        self._image_zero_enabled = False
+        self._image_zero_cache = {}
+        # X-axis display unit: "auto" or a unit name; the data stay in their
+        # plot unit (nm / mV) and only ticks + label are converted.
+        self._x_unit_choice = "auto"
+        self._x_plot_unit = ""
+        self._x_display_unit = ""
+        self._x_display_factor = 1.0
         self._font_scale = 1.0
         self._lcpd_line_info = {}
         self._delta_selection = []
@@ -7652,9 +7854,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         axis_vals = np.asarray(axis_vals, dtype=float)
         if rel_zero is None:
             rel_zero = self._relative_zero_shift()
-        if self._relative_zero_enabled and (axis_unit or "").lower() == "nm":
-            return axis_vals - rel_zero
-        return axis_vals
+        return axis_vals - self._x_offset_for_spec(spec, axis_vals, axis_unit, rel_zero)
 
     def _can_incremental_plot_update(self):
         if getattr(self, "_force_full_replot", False):
@@ -7685,7 +7885,6 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         show_points = self.show_points_cb.isChecked()
         show_lines = self.lines_cb.isChecked()
         offset_val = self.offset_spin.value()
-        relative_nm = bool(self._relative_zero_enabled)
         axis_choice = self.axis_combo.currentData() if getattr(self, "axis_combo", None) is not None else "primary"
         bg_id = self._background_spec_id or ""
         filter_sig = self._filter_signature()
@@ -7696,7 +7895,8 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         plotted = 0
         plotted_spec_ids = []
         active_ids = set()
-        xlabel = "Axis"
+        x_plot_unit = ""
+        x_axis_label = "Axis"
         for item in plot_items:
             spec = item.data(0, QtCore.Qt.UserRole)
             spec_id = item.data(0, QtCore.Qt.UserRole + 1)
@@ -7716,7 +7916,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             y_unit_raw = payload["y_unit_raw"]
             y_unit_final = payload["y_unit_final"]
             y_data = y_filtered + (plotted * offset_val) if waterfall else y_filtered
-            x_plot = x_vals - rel_zero if (relative_nm and axis_unit == "nm") else x_vals
+            x_plot = x_vals - self._x_offset_for_spec(spec, x_vals, axis_unit, rel_zero)
             x_plot, y_plot = self._decimate_curve_for_display(x_plot, y_data, visible_count)
             if not x_plot.size:
                 continue
@@ -7754,15 +7954,9 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             active_ids.add(spec_id)
             plotted_spec_ids.append(spec_id)
             plotted += 1
-            if relative_nm:
-                xlabel = "Z (nm, relative)"
-            elif axis_label:
-                if axis_unit and axis_unit.lower() == "v":
-                    xlabel = f"{axis_label} (mV)"
-                elif axis_unit and axis_unit not in str(axis_label):
-                    xlabel = f"{axis_label} ({axis_unit})"
-                else:
-                    xlabel = axis_label
+            if not x_plot_unit:
+                x_plot_unit = payload.get("axis_unit_plot") or axis_unit or ""
+                x_axis_label = axis_label
         for spec_id in list(self._line_map.keys()):
             if spec_id not in active_ids:
                 line = self._line_map.pop(spec_id, None)
@@ -7774,7 +7968,8 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         if not plotted_spec_ids:
             return False
         self._clear_empty_plot_text()
-        self.ax.set_xlabel(xlabel)
+        self._resolve_x_display_unit(x_plot_unit)
+        self.ax.set_xlabel(self._x_axis_label_text(x_axis_label, x_plot_unit))
         unit = next((val for val in y_units_after_filters if val), None)
         self.ax.set_ylabel(f"{channel} ({unit})" if unit else channel)
         self.ax.set_xscale("log" if self._plot_x_log else "linear")
@@ -8230,7 +8425,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self.position_inset_cb = QtWidgets.QCheckBox("Position inset")
         self.position_inset_cb.setToolTip("Show miniature of the acquisition image with spectrum locations")
         self.position_inset_cb.setChecked(True)
-        self.position_inset_cb.toggled.connect(self._on_visual_toggle)
+        self.position_inset_cb.toggled.connect(self._on_position_inset_toggled)
         vis_row.addWidget(self.position_inset_cb)
 
         self.offset_spin = QtWidgets.QDoubleSpinBox()
@@ -8290,13 +8485,35 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         self.axis_combo.setAccessibleName("Axis selection")
         self.axis_combo.setAccessibleDescription("Choose the X-axis variable for the plot")
         axis_row.addWidget(self.axis_combo, 1)
+        axis_row.addWidget(QtWidgets.QLabel("Unit:"))
+        self.x_unit_combo = QtWidgets.QComboBox()
+        self.x_unit_combo.setToolTip(
+            "Display unit of the X axis. Auto picks pm / \u00c5 / nm / \u00b5m (or \u00b5V / mV / V) "
+            "from the values shown; '(file)' is the unit stored in the data. "
+            "Only the axis ticks and label change - fits, exports and readouts keep the file values.")
+        self.x_unit_combo.setAccessibleName("X axis unit")
+        self.x_unit_combo.currentIndexChanged.connect(self._on_x_unit_changed)
+        axis_row.addWidget(self.x_unit_combo)
+        data_layout.addLayout(axis_row)
+
+        zero_row = QtWidgets.QHBoxLayout()
         self.relative_cb = QtWidgets.QCheckBox("Relative Z (zero at min)")
         self.relative_cb.setToolTip("Shift Z-axis to start from zero at minimum value")
         self.relative_cb.toggled.connect(self._on_relative_toggled)
         self.relative_cb.setAccessibleName("Relative Z mode")
         self.relative_cb.setAccessibleDescription("Enable relative Z-axis scaling")
-        axis_row.addWidget(self.relative_cb)
-        data_layout.addLayout(axis_row)
+        zero_row.addWidget(self.relative_cb)
+        self.image_zero_cb = QtWidgets.QCheckBox("Zero at image Z")
+        self.image_zero_cb.setToolTip(
+            "Z axes only: plot each sweep relative to the image's own Z (raw topography, "
+            "3x3 median) under that spectrum's position, so 0 is the imaged surface level "
+            "and every trace shows how far from it the sweep went. Needs the spectrum's "
+            "absolute start Z (Topo column) and its image loaded.")
+        self.image_zero_cb.toggled.connect(self._on_image_zero_toggled)
+        self.image_zero_cb.setAccessibleName("Zero at image Z")
+        zero_row.addWidget(self.image_zero_cb)
+        zero_row.addStretch(1)
+        data_layout.addLayout(zero_row)
 
         right_layout.addWidget(data_group)
 
@@ -9477,7 +9694,149 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
     def _on_relative_toggled(self, checked):
         self._record_user_action(f"Relative Z → {'on' if checked else 'off'}")
         self._relative_zero_enabled = bool(checked)
+        if checked and self.image_zero_cb.isChecked():
+            set_silent(self.image_zero_cb, checked=False)
+            self._image_zero_enabled = False
         self._request_plot_update(delay_ms=25)
+
+    def _on_image_zero_toggled(self, checked):
+        self._record_user_action(f"Zero at image Z \u2192 {'on' if checked else 'off'}")
+        self._image_zero_enabled = bool(checked)
+        if checked and self.relative_cb.isChecked():
+            set_silent(self.relative_cb, checked=False)
+            self._relative_zero_enabled = False
+        self._force_full_replot = True
+        self._request_plot_update(delay_ms=25)
+        if checked:
+            missing = [s for s in self.specs if self._image_zero_offset(s) is None]
+            if missing:
+                self._log(f"Zero at image Z: no image Z / start Z for {len(missing)} of "
+                          f"{len(self.specs)} spectra (hidden while this is on).")
+
+    def _on_x_unit_changed(self, _index=None):
+        data = self.x_unit_combo.currentData()
+        self._x_unit_choice = data or "auto"
+        self._record_user_action(f"X unit \u2192 {self._x_unit_choice}")
+        self._request_plot_update(delay_ms=20)
+
+    def _sync_x_unit_combo(self, plot_unit):
+        """Offer the units of the plotted axis's family; keep the user's
+        choice while it still applies, else fall back to Auto."""
+        u = (plot_unit or "").strip()
+        if u.lower() == "nm":
+            family, raw = _LENGTH_UNIT_ORDER[::-1], "nm"
+        elif u.lower() == "v" or u in _VOLTAGE_V_PER_UNIT:
+            family, raw = _VOLTAGE_UNIT_ORDER[::-1], "V"
+        else:
+            family, raw = (), ""
+        combo = self.x_unit_combo
+        current = tuple(combo.itemData(i) for i in range(1, combo.count()))
+        if current != tuple(family) or combo.count() == 0:
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("Auto", "auto")
+            for unit in family:
+                combo.addItem(f"{unit} (file)" if unit == raw else unit, unit)
+            if self._x_unit_choice not in family:
+                self._x_unit_choice = "auto"
+            idx = combo.findData(self._x_unit_choice)
+            combo.setCurrentIndex(max(0, idx))
+            combo.blockSignals(False)
+        combo.setEnabled(bool(family))
+
+    def _resolve_x_display_unit(self, plot_unit):
+        """Set the x display unit + factor from the Unit combo and the data
+        currently drawn (Auto). Call after the curves are drawn."""
+        self._x_plot_unit = (plot_unit or "").strip()
+        try:
+            self._sync_x_unit_combo(self._x_plot_unit)
+        except Exception:
+            pass
+        choice = self._x_unit_choice or "auto"
+        if choice == "auto":
+            max_abs = 0.0
+            for line in list(self._line_map.values()):
+                try:
+                    xd = np.asarray(line.get_xdata(), dtype=float)
+                except Exception:
+                    continue
+                xd = xd[np.isfinite(xd)]
+                if xd.size:
+                    max_abs = max(max_abs, float(np.max(np.abs(xd))))
+            unit = _auto_axis_display_unit(self._x_plot_unit, max_abs)
+        else:
+            unit = choice
+        factor = _axis_unit_scale_for(self._x_plot_unit, unit) if unit else 1.0
+        if not np.isfinite(factor) or factor <= 0:
+            factor, unit = 1.0, self._x_plot_unit
+        self._x_display_unit = unit or self._x_plot_unit
+        self._x_display_factor = float(factor)
+        try:
+            if self.x_unit_combo.count():
+                self.x_unit_combo.setItemText(0, f"Auto ({self._x_display_unit})" if self._x_display_unit else "Auto")
+        except Exception:
+            pass
+        return self._x_display_unit
+
+    def _x_axis_label_text(self, axis_label, plot_unit):
+        lbl = re.sub(r"\s*\((?:nm|pm|\u00c5|\u00b5m|um|m|mV|V|\u00b5V)\)\s*$", "", str(axis_label or "")).strip() or "Axis"
+        unit = self._x_display_unit or (plot_unit or "")
+        if (plot_unit or "").lower() == "nm":
+            if self._image_zero_enabled:
+                return f"{lbl} \u2212 Z(image) ({unit})"
+            if self._relative_zero_enabled:
+                return f"{lbl} ({unit}, zero at min)"
+        return f"{lbl} ({unit})" if unit else lbl
+
+    def _image_zero_offset(self, spec, axis_vals=None):
+        """Offset o so that display x = axis_vals - o puts 0 at the image's
+        Z under this spectrum: o = axis[0] - (Z_start - Z_image). Works for
+        an absolute (Topo) and a relative (dz) Z axis alike, as long as the
+        axis moves the same way as Topo; None when it can't be placed."""
+        if not spec:
+            return None
+        if axis_vals is None:
+            axis_vals, _lbl, unit = self._axis_for_spec(spec)
+            if (unit or "").lower() != "nm":
+                return None
+        vals = np.asarray(axis_vals, dtype=float)
+        finite = np.flatnonzero(np.isfinite(vals))
+        if not finite.size:
+            return None
+        axis_key = self.axis_combo.currentData() if getattr(self, "axis_combo", None) is not None else "primary"
+        cache_key = (self._spec_id(spec), axis_key, str(spec.get("image_key") or ""), float(vals[finite[0]]))
+        if cache_key in self._image_zero_cache:
+            return self._image_zero_cache[cache_key]
+        result = None
+        z0, _lbl = _spec_start_z_nm(spec)
+        zimg = _image_z_at_spec_nm(self.viewer, spec, spec.get("image_key"))
+        if z0 is not None and zimg is not None:
+            ok = True
+            topo = _topo_axis_from_spec(spec)
+            if topo is not None:
+                t = np.asarray(topo.get("values", []), dtype=float)
+                if t.size == vals.size and t.size > 1:
+                    d_topo = float(t[finite[-1]] - t[finite[0]])
+                    d_axis = float(vals[finite[-1]] - vals[finite[0]])
+                    if abs(d_topo) > 1e-6 and abs(d_axis) > 1e-6 and (d_topo > 0) != (d_axis > 0):
+                        ok = False
+            if ok:
+                result = float(vals[finite[0]]) - (float(z0) - float(zimg))
+        self._image_zero_cache[cache_key] = result
+        return result
+
+    def _x_offset_for_spec(self, spec, axis_vals, axis_unit, rel_zero):
+        """Display x = axis_vals - this. Z (nm) axes only: the global min
+        shift ('Relative Z') or the per-spectrum image-Z shift (NaN, i.e.
+        hidden, when that spectrum can't be placed)."""
+        if (axis_unit or "").lower() != "nm":
+            return 0.0
+        if self._image_zero_enabled:
+            off = self._image_zero_offset(spec, axis_vals)
+            return float("nan") if off is None else off
+        if self._relative_zero_enabled:
+            return float(rel_zero or 0.0)
+        return 0.0
 
     def _on_item_check_changed(self, item, column):
         self._record_user_action("Traffic: checked item changed")
@@ -9515,7 +9874,6 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         offset_val = self.offset_spin.value()
         scale = self._estimate_channel_scale(channel)
         self._configure_offset_spin(scale)
-        relative_nm = bool(self._relative_zero_enabled)
 
         selected_ids = {item.data(0, QtCore.Qt.UserRole + 1) for item in self._selected_items()}
         plot_items = self._visible_plot_items()
@@ -9545,9 +9903,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             payload = self._curve_payload_for_plot(spec, spec_id, channel, axis_choice, bg_id, filter_sig)
             if payload is None:
                 continue
-            x_full = payload["x"]
-            if relative_nm and payload["axis_unit"] == "nm":
-                x_full = x_full - rel_zero
+            x_full = payload["x"] - self._x_offset_for_spec(spec, payload["x"], payload["axis_unit"], rel_zero)
             res = None
             if fit_overlay or fit_colors:
                 res = self._potential_fit_for_curve(spec_id, x_full, payload["y"])
@@ -9586,7 +9942,7 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             # Apply waterfall offset
             curve_offset = plotted * offset_val if waterfall else 0.0
             y_data = y_filtered + curve_offset
-            x_plot = x_vals - rel_zero if (relative_nm and axis_unit == "nm") else x_vals
+            x_plot = x_vals - self._x_offset_for_spec(spec, x_vals, axis_unit, rel_zero)
             x_plot, y_plot = self._decimate_curve_for_display(x_plot, y_data, visible_count)
             y_units_after_filters.append(y_unit_final or y_unit_raw)
             if color_mode == "cycle":
@@ -9681,23 +10037,20 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
                         if self._display_name(spec) == name:
                             self._legend_map[leg_line] = self._spec_id(spec)
                             break
-        xlabel = "Axis"
-        if relative_nm:
-            xlabel = "Z (nm, relative)"
+        x_axis_label, x_plot_unit = "Axis", ""
+        if entries:
+            x_axis_label = entries[0][2].get("axis_label") or "Axis"
+            x_plot_unit = entries[0][2].get("axis_unit_plot") or entries[0][2].get("axis_unit") or ""
         else:
-            # derive from any available spec axis label
             for item in self._selected_items() or self._checked_items():
                 spec = item.data(0, QtCore.Qt.UserRole)
                 if spec:
                     _, lbl, unit = self._axis_for_spec(spec)
-                    if lbl:
-                        xlabel = lbl
-                    if unit and unit.lower() == "v":
-                        xlabel = f"{lbl} (mV)"
-                    elif unit and unit not in xlabel:
-                        xlabel = f"{lbl} ({unit})"
+                    x_axis_label = lbl or "Axis"
+                    x_plot_unit = "mV" if (unit or "").lower() == "v" else (unit or "")
                     break
-        self.ax.set_xlabel(xlabel)
+        self._resolve_x_display_unit(x_plot_unit)
+        self.ax.set_xlabel(self._x_axis_label_text(x_axis_label, x_plot_unit))
         unit = None
         for val in y_units_after_filters:
             if val:
@@ -10423,7 +10776,8 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         if stack_keys:
             text += f" | XY stacks {len(stack_keys)}"
         bg_txt = "BG set" if self._background_spec_id else "No BG"
-        mode_txt = "Relative" if self._relative_zero_enabled else "Absolute"
+        mode_txt = ("Zero at image Z" if self._image_zero_enabled
+                    else "Relative" if self._relative_zero_enabled else "Absolute")
         text += f" | {bg_txt} | {mode_txt}"
         self.status_label.setText(text)
 
@@ -10958,6 +11312,18 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
                 block(False)
         self._show_position_inset = checked
         self._update_position_inset_compare()
+        self.canvas.draw_idle()
+
+    def _on_position_inset_toggled(self, checked):
+        # Rebuild the inset directly: the plot update may take the
+        # incremental path, which only touches the inset when the set of
+        # plotted curves changes - so un-ticking left the inset up and
+        # re-ticking never rebuilt it.
+        self._record_user_action(f"Position inset \u2192 {'on' if checked else 'off'}")
+        self._show_position_inset = bool(checked)
+        self._update_position_inset_compare()
+        self.canvas.draw_idle()
+
     def _gather_plotted_traces(self, for_export=False):
         traces = []
         channel = self.channel_combo.currentText()
@@ -10966,7 +11332,6 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
         # true measured axis and un-offset Y, so exports gather with these
         # disabled; background subtraction and data filters are analysis
         # choices the user configured, so those are kept in both paths.
-        relative_nm = self.relative_cb.isChecked() and not for_export
         waterfall = self.waterfall_cb.isChecked() and not for_export
         offset_val = self.offset_spin.value()
         rel_zero = self._relative_zero_shift()
@@ -10991,8 +11356,8 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             y_base = self._subtract_background(axis_vals, data, bg_spec)
             y_data = y_base + (plotted * offset_val) if waterfall else y_base
             x_vals = axis_vals
-            if relative_nm and axis_unit == "nm":
-                x_vals = x_vals - rel_zero
+            if not for_export:
+                x_vals = x_vals - self._x_offset_for_spec(spec, axis_vals, axis_unit, rel_zero)
             axis_plot_scale = 1.0
             axis_unit_plot = axis_unit
             if axis_unit.lower() == "v" and np.isfinite(x_vals).any():
@@ -12420,24 +12785,42 @@ class SpectroscopyCompareDialog(QtWidgets.QDialog):
             except Exception:
                 pass
             major = cfg.get("major")
+            # X axis in a display unit (pm/Å/...): ticks are picked and
+            # labelled in that unit, data stay native. A set major spacing
+            # is read in the display unit too.
+            factor = 1.0
+            if axis_key == "x" and not getattr(self, "_plot_x_log", False):
+                factor = float(getattr(self, "_x_display_factor", 1.0) or 1.0)
+            scaled = abs(factor - 1.0) > 1e-12
+
+            def _plain_locator(f=factor, s=scaled):
+                return _ScaledLocator(f) if s else MaxNLocator(nbins='auto')
             if major and major > 0:
                 try:
                     if abs(major) < 1e-12:
                         major = None
                     else:
                         data_lim = axis.get_view_interval()
-                        span = abs(data_lim[1] - data_lim[0])
+                        span = abs(data_lim[1] - data_lim[0]) * factor
                         if np.isfinite(span) and span / major > 2000:
                             raise ValueError("Too many major ticks requested.")
-                        axis.set_major_locator(MultipleLocator(major))
+                        axis.set_major_locator(MultipleLocator(major / factor))
                 except Exception:
                     try:
-                        axis.set_major_locator(MaxNLocator(nbins='auto'))
+                        axis.set_major_locator(_plain_locator())
                     except Exception:
                         pass
             else:
                 try:
-                    axis.set_major_locator(MaxNLocator(nbins='auto'))
+                    axis.set_major_locator(_plain_locator())
+                except Exception:
+                    pass
+            if axis_key == "x" and not getattr(self, "_plot_x_log", False):
+                try:
+                    if scaled:
+                        axis.set_major_formatter(_scaled_tick_formatter(factor))
+                    elif not isinstance(axis.get_major_formatter(), ScalarFormatter):
+                        axis.set_major_formatter(ScalarFormatter())
                 except Exception:
                     pass
             minor_count = int(cfg.get("minor_count", 0))
